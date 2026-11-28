@@ -63,7 +63,7 @@ func TestParseClaims(t *testing.T) {
 }
 
 func TestCondenseKeepsRecent(t *testing.T) {
-	msgs := []Message{{"user", strings.Repeat("a", 100)}, {"assistant", strings.Repeat("b", 100)}, {"user", "latest"}}
+	msgs := []Message{{Role: "user", Text: strings.Repeat("a", 100)}, {Role: "assistant", Text: strings.Repeat("b", 100)}, {Role: "user", Text: "latest"}}
 	out := Condense(msgs, 1000, 120)
 	if !strings.Contains(out, "latest") || strings.Contains(out, "aaaa") {
 		t.Fatalf("%q", out)

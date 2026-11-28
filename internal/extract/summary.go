@@ -186,14 +186,48 @@ func RunSummary(s *kb.Store, o SummaryOptions) (*Result, error) {
 		// The transcript itself was read past this point already.
 		return &Result{Skipped: "the range this summary stands for was already extracted from the transcript"}, nil
 	}
+	// The turns in the range are taken as well once the summary is, as the
+	// transcript's own extraction would take them: a copy of them in a
+	// branched session's transcript is not sent to the model next to the
+	// summary, nor while the summary is with the model.
+	var turns []string
+	if tr, err := parseJSONL(covers, st.Offset, o.Upto); err == nil {
+		for _, m := range tr.Messages {
+			if m.UUID != "" {
+				turns = append(turns, m.UUID)
+			}
+		}
+	}
+	var resv *turnReservation
+	if len(turns) > 0 && !o.DryRun {
+		timeout := time.Duration(s.Cfg.Extract.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = defaultTimeout
+		}
+		resv, err = reserveTurns(s, covers, timeout+10*time.Minute, func(state func(string) turnState) []string {
+			var free []string
+			for _, u := range turns {
+				if state(u) == turnFree {
+					free = append(free, u)
+				}
+			}
+			return free
+		})
+		warnTurns(outWriter(o.Out), covers, err)
+	}
 	res, err := Run(s, Options{
 		Path: o.File, Source: "claude", SessionID: o.Session, Actor: o.Actor, Command: o.Command, DryRun: o.DryRun, Out: outWriter(o.Out),
 		Final: true, NoMinimum: true, Whole: true,
 		Resource: fmt.Sprintf("claude session %s, compaction summary %d (a summary of part of the session, not the conversation itself)", o.Session, o.N),
 	})
 	if err != nil || o.DryRun {
+		warnTurns(outWriter(o.Out), covers, resv.release())
 		return res, err // nothing moves: the transcript's own extraction covers the range
 	}
+	if resv == nil {
+		resv = &turnReservation{s: s, path: covers}
+	}
+	warnTurns(outWriter(o.Out), covers, resv.commit(o.Session, "compaction-summary", turns))
 	st.Covered = append(st.Covered, coveredRange{From: st.Offset, To: o.Upto, By: "compaction-summary", Hash: hash, N: o.N, At: time.Now().UTC().Format(time.RFC3339)})
 	st.Path, st.Offset, st.Updated = covers, o.Upto, time.Now().UTC().Format(time.RFC3339)
 	raw, _ := json.Marshal(st)
