@@ -28,3 +28,6 @@ Append-only record of changes made through `kb`. Newest last. Do not edit.
 - [2026-11-28T05:07:23Z] add facts/rule-count-cap-runs-before-the-managed-file-split-so by claude-code - Rule count cap runs before the managed-file split, so subagents lose global rules
 - [2026-11-28T05:07:23Z] add facts/codex-memory-stores-per-session-rollout-summaries-carry by claude-code - Codex memory stores: per-session rollout_summaries carry thread_id/cwd; top-level aggregates exceed 200 KiB
 - [2026-11-28T05:25:22Z] deprecate facts/rule-count-cap-runs-before-the-managed-file-split-so by claude-code - fixed: planDelivery now removes managed-file rules before the 40-rule cap, and core global rules give way last on every surface; documented in docs/ARCHITECTUR…
+- [2026-11-28T08:40:30Z] add facts/claude-code-copies-earlier-messages-into-forked by claude-code - Claude Code copies earlier messages into forked or continued transcripts with their original uuid
+- [2026-11-28T08:40:30Z] add facts/codex-records-each-thread-s-memory-eligibility-in-state-5 by claude-code - Codex records each thread's memory eligibility in state_5.sqlite threads.memory_mode
+- [2026-11-28T08:40:30Z] add facts/codex-forks-point-at-the-parent-rollout-instead-of-copying by claude-code - Codex forks point at the parent rollout instead of copying its items
