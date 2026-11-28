@@ -1039,11 +1039,15 @@ func sortedKeysOf(m map[string]*ledgerEntry) []string {
 }
 
 // ScanMemories imports agents' memory files: Claude Code's typed auto memory
-// through the deterministic adapter, everything else through the model.
+// through the deterministic adapter, Codex's per-session summaries routed by
+// the session's cwd, everything else through the model.
 func ScanMemories(s *kb.Store, which string, o ImportOptions) []string {
 	var report []string
 	if which == "claude" || which == "all" {
 		report = append(report, ImportClaudeMemory(s, o)...)
+	}
+	if which == "codex" || which == "all" {
+		report = append(report, ImportCodexMemory(s, o)...)
 	}
 	if srcs := MemorySources(s, which); len(srcs) > 0 {
 		report = append(report, ImportAll(s, srcs, o)...)

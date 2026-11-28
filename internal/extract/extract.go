@@ -350,6 +350,9 @@ type Result struct {
 	// Reimport: files whose rules relied on an entry this import narrowed
 	// or retired; their saved import no longer stands.
 	Reimport []string
+	// TooLarge: the file is larger than one import sends, so nothing was
+	// sent; it stays pending.
+	TooLarge bool
 }
 
 type state struct {
@@ -365,6 +368,10 @@ type state struct {
 	// was added for it. When one of them is narrowed or retired because
 	// its own file changed, this file has to be imported again.
 	ReliesOn []string `json:"relies_on,omitempty"`
+	// TooLarge: the hash of the complete content last found too large to
+	// send. Nothing of it was imported; it tells a later scan whether the
+	// file changed meanwhile.
+	TooLarge string `json:"too_large,omitempty"`
 }
 
 func statePath(s *kb.Store, path string) string {

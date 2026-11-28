@@ -49,6 +49,24 @@ type FileSource struct {
 	// when it had no such condition, must not go on applying more widely
 	// than the file now says.
 	Unsupported string
+	// StateKey records the import under this key instead of the file's
+	// path: for a unit that can sit in several files over time (one Codex
+	// session, whose summary moves between memory stores).
+	StateKey string
+	// Date is the revision date the source records about itself, when it
+	// has one (a Codex summary's updated_at); otherwise the file's
+	// modification time is used.
+	Date time.Time
+	// Session is the session the source says it came from (lineage).
+	Session string
+}
+
+// key names where a source's import is recorded.
+func (src FileSource) key() (string, error) {
+	if src.StateKey != "" {
+		return src.StateKey, nil
+	}
+	return filepath.Abs(src.Path)
 }
 
 // ImportOptions controls an import run.
@@ -78,6 +96,9 @@ func (o ImportOptions) wants(project string) bool {
 	return false
 }
 
+// skipUnchanged: the file's content was imported already.
+const skipUnchanged = "unchanged since last import"
+
 var kbBlockRe = regexp.MustCompile(`(?s)<!-- kb:begin.*?<!-- kb:end -->\n?`)
 
 // ImportFile turns a memory or rule file into knowledge entries.
@@ -93,42 +114,47 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 		if err != nil {
 			return res, err
 		}
-		if abs, aerr := filepath.Abs(src.Path); aerr == nil {
-			res.Reimport = forgetDependents(s, retired, abs)
+		if key, kerr := src.key(); kerr == nil {
+			res.Reimport = forgetDependents(s, retired, key)
 		}
 		// What was last imported from this file no longer stands. Forget
 		// it, so that the file is imported again when it is supported
 		// again, even with exactly the content it had before.
-		if abs, aerr := filepath.Abs(src.Path); aerr == nil && loadState(s, abs).Hash != "" {
-			return res, saveHash(s, abs, "")
+		if key, kerr := src.key(); kerr == nil && loadState(s, key).Hash != "" {
+			return res, saveHash(s, key, "")
 		}
 		return res, nil
 	}
+	// The whole file, always: what is hashed is what the file says, so a
+	// change anywhere in it is seen, however long the file is.
 	data, err := os.ReadFile(src.Path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxImportBytes {
-		data = data[:maxImportBytes]
-	}
 	if src.Content != "" || src.Prepared {
 		data = []byte(src.Content)
 	}
-	// The source's own modification time, not the time of this import.
-	var sourceDate time.Time
-	if st, err := os.Stat(src.Path); err == nil {
-		sourceDate = st.ModTime().UTC()
+	// The source's own date, not the time of this import: the date it
+	// records about itself, or else its modification time.
+	sourceDate, basis := src.Date.UTC(), kb.BasisSourceUpdatedAt
+	if src.Date.IsZero() {
+		sourceDate, basis = time.Time{}, kb.BasisSourceMtime
+		if st, err := os.Stat(src.Path); err == nil {
+			sourceDate = st.ModTime().UTC()
+		}
 	}
-	// Never re-import kb's own managed blocks (pointer, delivered rules).
-	content := strings.TrimSpace(kbBlockRe.ReplaceAllString(string(data), ""))
+	content := importContent(data)
 	hash := importHash(content, src.Applies)
-	abs, _ := filepath.Abs(src.Path)
-	st := loadState(s, abs)
+	key, err := src.key()
+	if err != nil {
+		return nil, err
+	}
+	st := loadState(s, key)
 	// A project-filtered run only takes part of the file, so it neither
 	// skips on, nor records, the content hash.
 	filtered := len(o.Projects) > 0
 	if !o.Force && !filtered && st.Hash == hash {
-		res.Skipped = "unchanged since last import"
+		res.Skipped = skipUnchanged
 		return res, nil
 	}
 	if filtered && src.Project != "" && src.Project != kb.GlobalProject && !o.wants(src.Project) {
@@ -148,9 +174,28 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 		// from a file with nothing in it would make them apply everywhere.
 		res.Skipped = "nothing to import"
 		if !o.DryRun {
-			return res, saveHash(s, abs, hash)
+			return res, saveHash(s, key, hash)
 		}
 		return res, nil
+	}
+	// One import sends a file whole or not at all. Cutting it would import
+	// part of it as if it were all of it, and nothing would say what was
+	// left out. A file too large is pending: it is reported on every scan,
+	// and what was imported from it earlier stays as it is.
+	if len(content) > maxImportBytes {
+		res.TooLarge = true
+		res.Skipped = fmt.Sprintf("too large to send: %d KiB, more than the %d KiB one import takes; nothing was sent, and it stays pending until it is smaller", (len(content)+1023)>>10, maxImportBytes>>10)
+		switch st.TooLarge {
+		case "":
+		case hash:
+			res.Skipped += "; unchanged since the last scan"
+		default:
+			res.Skipped += "; changed since the last scan"
+		}
+		if o.DryRun || filtered {
+			return res, nil
+		}
+		return res, saveTooLarge(s, key, hash)
 	}
 	// Rules this file gave earlier under another condition than it has now.
 	// A changed condition applies to what the file still states, and only
@@ -236,10 +281,10 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 			// The default project comes from a real repository (or is global).
 			NewProject: project == src.Project,
 			Sources: []okf.Source{{ID: srcID, Resource: displayPath(src.Path), Author: src.Agent.String(),
-				LastModified: sourceDate.Format(time.RFC3339), IngestedAt: s.Now().UTC().Format(time.RFC3339)}},
+				LastModified: sourceDate.Format(time.RFC3339), IngestedAt: s.Now().UTC().Format(time.RFC3339), Session: src.Session}},
 			// Ingested, not checked against the code now: no commit, and the
 			// deadline counts from the file's own date.
-			SourceOnly: true, SourceDate: sourceDate, SourceDateBasis: kb.BasisSourceMtime,
+			SourceOnly: true, SourceDate: sourceDate, SourceDateBasis: basis,
 		}
 		if in.Description == "" {
 			in.Description = c.Title
@@ -294,11 +339,18 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 	}
 	// Files that relied on a rule this file just re-scoped state it too,
 	// perhaps for other files: they are read again.
-	res.Reimport = forgetDependents(s, res.Rescoped, abs)
+	res.Reimport = forgetDependents(s, res.Rescoped, key)
 	if filtered {
 		return res, nil
 	}
-	return res, saveHash(s, abs, hash, reliesOn...)
+	return res, saveHash(s, key, hash, reliesOn...)
+}
+
+// importContent is what an import reads from a file: all of it, without
+// kb's own managed blocks (pointer, delivered rules), which are never
+// imported back.
+func importContent(data []byte) string {
+	return strings.TrimSpace(kbBlockRe.ReplaceAllString(string(data), ""))
 }
 
 // importHash identifies what an import took from a file: its content and,
@@ -498,6 +550,19 @@ func saveHash(s *kb.Store, path, hash string, reliesOn ...string) error {
 	return os.WriteFile(p, data, 0o644)
 }
 
+// saveTooLarge records the content of a file found too large to send,
+// keeping what was imported from it earlier.
+func saveTooLarge(s *kb.Store, path, hash string) error {
+	p := statePath(s, path)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	st := loadState(s, path)
+	st.Path, st.TooLarge, st.Updated = path, hash, time.Now().UTC().Format(time.RFC3339)
+	data, _ := json.Marshal(st)
+	return os.WriteFile(p, data, 0o644)
+}
+
 // forgetDependents clears the saved import of every file that added nothing
 // because one of the given entries already said it. Those entries have just
 // been narrowed or retired for their own file's sake; the other files may
@@ -580,20 +645,13 @@ func claudeProjectDirName(path string) string {
 }
 
 // MemorySources finds the memory files of agents without a typed format:
-// "codex", "hermes", "antigravity", or "all". They go through the model.
+// "hermes", "antigravity", or "all". They go through the model.
+// Claude Code's auto memory (ImportClaudeMemory) and Codex's memory
+// (ImportCodexMemory) have their own importers.
 func MemorySources(s *kb.Store, which string) []FileSource {
 	var out []FileSource
 	add := func(glob string, agent kb.Actor, project string) {
-		matches, _ := filepath.Glob(glob)
-		for _, m := range matches {
-			if st, err := os.Stat(m); err == nil && !st.IsDir() {
-				out = append(out, FileSource{Path: m, Kind: KindMemory, Agent: agent, Project: project})
-			}
-		}
-	}
-	// Claude Code's auto memory has its own adapter (ImportClaudeMemory).
-	if which == "codex" || which == "all" {
-		add(filepath.Join(codexDir(), "memories", "*.md"), kb.Actor{Producer: "codex"}, globalOrCurrent(s))
+		out = append(out, globFiles(glob, agent, project)...)
 	}
 	if which == "hermes" || which == "all" {
 		for _, f := range []string{"MEMORY.md", "USER.md"} {
@@ -602,6 +660,18 @@ func MemorySources(s *kb.Store, which string) []FileSource {
 	}
 	if which == "antigravity" || which == "all" {
 		add(filepath.Join(homeDir(), ".gemini", "antigravity", "knowledge", "*", "artifacts", "*.md"), kb.Actor{Producer: "antigravity"}, globalOrCurrent(s))
+	}
+	return out
+}
+
+// globFiles lists the regular files a pattern matches as memory sources.
+func globFiles(glob string, agent kb.Actor, project string) []FileSource {
+	var out []FileSource
+	matches, _ := filepath.Glob(glob)
+	for _, m := range matches {
+		if st, err := os.Stat(m); err == nil && !st.IsDir() {
+			out = append(out, FileSource{Path: m, Kind: KindMemory, Agent: agent, Project: project})
+		}
 	}
 	return out
 }
@@ -625,7 +695,7 @@ func ImportAll(s *kb.Store, srcs []FileSource, o ImportOptions) []string {
 	// A file read earlier in this run whose rules relied on an entry that a
 	// later file narrowed or retired: read it again now, once.
 	for _, src := range srcs {
-		abs, err := filepath.Abs(src.Path)
+		abs, err := src.key()
 		if err != nil || !again[abs] || src.Unsupported != "" || loadState(s, abs).Hash != "" {
 			continue
 		}
