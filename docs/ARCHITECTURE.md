@@ -236,6 +236,44 @@ Rev 2 shares all three.
   - Claude Code's memory is imported automatically at `SessionEnd`.
   - Claude Code's typed memory files are imported without a model and keep
     their identity; all imports are source-only (§2.13).
+  - Codex's memory is imported one session at a time, from Codex's
+    per-session summaries in `memories/rollout_summaries/` (store v1) and
+    `memories_v2/rollout_summaries/` (store v2) under `CODEX_HOME` (default
+    `~/.codex`). A summary opens with plain `key: value` lines, not YAML:
+    `thread_id`, `updated_at`, `rollout_path`, `cwd`, and `git_branch` only
+    when the session had one. A file without `thread_id` and `cwd` is
+    reported, not imported.
+  - Each session goes to the project of its `cwd`, found the way
+    `--scan codex` finds it (in a repo bundle: only sessions that ran inside
+    the repository). It is imported through a store attached to that
+    repository, so a project the import creates records it. Every entry from
+    the session goes to that project: unlike other memory files, the model is
+    not offered `global` or another project. A session whose `cwd` belongs to
+    no project, such as a removed worktree or a directory outside any
+    repository, is listed by directory and not imported. It is never sent to
+    `global`.
+  - While Codex dual-writes, a session has a copy in each store, under
+    another file name and with other text. The import is recorded under the
+    `thread_id`, not the path: the copy with the latest `updated_at` is
+    read; among equal ones, the copy whose content was imported already,
+    then v2, then the first path. So a session is sent once, and a new copy
+    of the same state in the other store does not send it again. A newer
+    `updated_at` does.
+  - v1's top-level `MEMORY.md`, `raw_memories.md` and `memory_summary.md` are
+    aggregates of the same sessions (450 KB and 1.1 MB seen). While any
+    summary exists they are not read, so the sessions are not imported again
+    as independent evidence; entries and records from earlier imports stay.
+    Without summaries (an older Codex) they are read as before.
+  - Codex publishes a summary only for a chat it let into memory, so the
+    import needs no eligibility check of its own and does not read Codex's
+    SQLite state.
+  - `-p` picks Codex sessions by the project they ran in. A picked session
+    is imported whole and recorded, so a later full scan does not send it
+    again.
+  - Every memory or rule file is hashed whole and sent whole or not at all.
+    One larger than an import takes (200 KiB) is never cut. It is reported
+    as too large on every scan, with whether it changed since the last scan,
+    and nothing of it is sent.
 - **Rule-file import:** `kb rules import` splits rule files written for one
   agent into atomic, agent-neutral rules. Files are read the way their own
   agent loads them, and a path-scoped rule stays conditional (§2.14).
@@ -1037,6 +1075,9 @@ These should be checked against current vendor docs and installed versions:
   - `CLAUDECODE=1` in tool shells.
 - **Codex:**
   - rollout location `~/.codex/sessions/**/rollout-*.jsonl` and `session_meta.cwd`;
+  - the memory stores' layout (`memories/` and `memories_v2/`, their
+    `rollout_summaries/` and the summary header), seen with 0.169.0 and
+    undocumented;
   - whether `~/.codex/AGENTS.md` is read globally;
   - the skills directory;
   - `shell_environment_policy.set`.

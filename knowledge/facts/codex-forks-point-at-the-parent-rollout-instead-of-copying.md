@@ -18,7 +18,13 @@ verified:
     rev: 2
     commit: 5cf8fd121dd6
     evidence: 'compared the leading user/assistant messages of each local Codex fork with its parent rollout on 2026-11-28: 16 identical for the fork without history_base, 0 for one with it; the Codex review of PR #14 reported the same 16-message match'
-stale_after: "2027-02-26T13:11:46Z"
+  - by: claude-code
+    at: "2026-11-28T15:54:38Z"
+    result: confirmed
+    rev: 2
+    commit: 9f01da34de71
+    evidence: 'rechecked session_meta of the 4 local Codex fork rollouts on 2026-11-28: the 0.169.0-alpha.11.1 and two 0.171.0-alpha.13 forks carry history_base, the 0.171.0-alpha.13.2 fork does not; the extract.go changes since (PR #13, Codex memory import) do not touch Codex fork handling'
+stale_after: "2027-02-26T15:54:38Z"
 revision: 2
 updated: {by: claude-code, at: "2026-11-28T13:11:46Z", rev: 2, commit: 5cf8fd121dd6, evidence: 'forks without history_base copy the parent''s messages (Codex review of PR #14)'}
 ---
