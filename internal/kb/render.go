@@ -134,6 +134,9 @@ func (s *Store) RenderNode(n *Node) string {
 	if Conditional(m) {
 		fmt.Fprintf(&b, "conditional rule: applies only %s (not delivered at session start; kb rules -f <path>)\n", appliesNote(m.AppliesTo))
 	}
+	if IsCore(n) {
+		b.WriteString("core rule: the last rule to be left out when a delivery cannot hold every rule (kb rules core)\n")
+	}
 	fmt.Fprintf(&b, "generated: %s at %s", m.Generated.By, m.Generated.At)
 	if m.Generated.Commit != "" {
 		fmt.Fprintf(&b, " (commit %s)", m.Generated.Commit)
@@ -343,6 +346,9 @@ func RenderStatus(r *StatusReport) string {
 	}
 	if d := r.Delivery; d != nil && d.Native > 0 {
 		fmt.Fprintf(&b, "; %d reach Claude Code through its managed rules file", d.Native)
+	}
+	if d := r.Delivery; d != nil && d.CoreOmitted > 0 {
+		fmt.Fprintf(&b, "; %d of the %d core rule(s) do not fit session start either: shorten them or mark fewer as core (kb rules core)", d.CoreOmitted, d.Core)
 	}
 	if d := r.Delivery; d != nil && d.BriefOmitted > 0 {
 		fmt.Fprintf(&b, "; %d health line(s) left out of session start to fit the budget", d.BriefOmitted)

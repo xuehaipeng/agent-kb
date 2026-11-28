@@ -362,8 +362,10 @@ and is not asked to read the file. Forty rules of full length came to about
   our own, since no host limit is documented for that field.
 - One pure planner (`planDelivery`) fits the payload. Whole lines only. When
   it is too big, brief lines go first (replaced by a one-line notice), then
-  rules from the end: global before project, as the count cap does. The
-  40-rule cap stays as a second bound.
+  rules from the end in the count cap's order: global rules that are not
+  core, then project rules, then core rules (§2.19). The 40-rule cap stays
+  as a second bound; the planner applies it after removing what the managed
+  rules file delivers (§2.19).
 - Sizes are counted in **UTF-16 code units**, which is how a JavaScript host
   measures string length and is never less than the number of characters.
   Issue #3 proposed 9,000 UTF-8 bytes; that is safe too, but it would cut
@@ -585,7 +587,8 @@ can be trusted with.
   refresh hand over context as JSON, so their budget covers the serialized
   output: the envelope, the escaping of the text, and the refresh's opening
   notice. HTML characters are not escaped.
-- **Subagents get the complete set** through `SubagentStart`, whatever the
+- **Subagents get every rule that applies** through `SubagentStart`, within
+  the cap and budget of §2.12 (core rules give way last, §2.19), whatever the
   main agent received and whatever the subagent's type. Explore, Plan and
   agents with `omitClaudeMd` load no instruction files, and which other
   agents do has not been verified on a live session, so nothing is assumed.
@@ -773,6 +776,59 @@ transcript, and the same range must not reach the model twice.
   needs (a summary standing for a transcript range). None of this was
   tested against a live compaction.
 
+### 2.19 Core rules and the cap order *(issue #11 item 3)*
+
+§2.12 left global rules out before project rules everywhere, because a
+project's rules are more specific. Use showed the cost. One project with 85
+applicable rules filled the count cap with its own, and the user-wide
+preferences disappeared from `kb rules`, MCP `instructions` and
+`SubagentStart`. Claude Code's main agent still had them from the managed
+rules file, but Explore and Plan subagents, which load no instruction file,
+had none. Status misreported it as well: the count cap ran before the
+planner removed what the managed file delivers, so those rules were counted
+in `omitted_by_count` with `native: 0`. This section revises the policy; a
+larger cap would only move the problem.
+
+- **Core is an explicit mark.** `core: true` on a global rule, set with `kb
+  add rule ... --global --core` or `kb rules core <id>...` (`--remove`
+  clears it). Only an unconditional global rule in a hub can be core: a
+  project's rules already outrank global ones, and a conditional rule is
+  never always-on. Nothing sets it on its own: imports, extraction and
+  `--from` seeding never do, so imported feedback is not promoted to a
+  universal rule. A mark that means nothing (written by hand on another
+  entry) is a lint warning and changes no delivery.
+- **The mark is not content.** It makes no revision, so trust, verification
+  history and the deadline stay as they were. It does change the rule
+  digest, because a capped delivery then holds a different set, so the rule
+  refresh hook (§2.15) hands agents the new set. The change is logged and
+  autocommitted like any write.
+- **One order on every surface.** What gives way, from the end of each group:
+  brief lines (push surfaces only), global rules that are not core, project
+  rules, core rules. `capRules` applies it to the count and `planDelivery`
+  to the size, for `kb rules`, SessionStart, SubagentStart, the rule
+  refresh, MCP `instructions`, the managed rules file and the user-level
+  Codex/Antigravity blocks. Core rules lead the global group wherever rules
+  are rendered. Without core rules every surface renders what it did before,
+  so a managed file written by an earlier version stays current.
+- **The managed file's rules take no slots.** Push surfaces plan from the
+  uncapped set: the planner removes the rules the managed file holds, then
+  applies the 40-rule cap, then the budget. Those rules count as `native`,
+  never as omitted. `kb rules`, which any agent may pull, keeps the capped set.
+- **A core that does not fit is reported.** When core rules themselves are
+  cut, the payload says how many and how to read them; `kb status` says how
+  many of the core rules do not fit session start and asks for shorter rules
+  or fewer core ones; `kb rules core` lists the core rules with how many
+  reach session start and each subagent here. `rules_delivery` gains `core`
+  and `core_omitted`. `rules_delivered` stays the count before any cap.
+- **Diagnostics say what subagents get.** `kb rules --delivery` used to say
+  every subagent receives the complete set; when a cap applies it now says
+  how many of the applicable rules `SubagentStart` holds.
+
+**Not done here:** workflow applicability and moving long procedures into
+skills (the rest of issue #11 item 3). Codex has no hook here, so its
+project rules still arrive only through `kb rules`. Live clients were not
+tested; the hooks ran with synthetic input, as in §2.15.
+
 ## 3. Doc C (ChatGPT plan) review
 
 **Adopted in rev 2** (also: §2.9, repo docs as the source of truth):
@@ -815,7 +871,7 @@ transcript, and the same range must not reach the model twice.
 | `kb search [query] [-f path] [-p project] [--all]` | compact ranked headers with trust badges |
 | `kb show <id>` | entry with trust trail, revisions, resources, fenced body |
 | `kb add <type> <title> -d ... [-e evidence] [--global [--for ...]]` | record knowledge (`rule` = convention) |
-| `kb rules [-p project / --all] [-f path] [import]` | the rules that apply here (§2.11), or only to a file (§2.14); share rule files written for one agent |
+| `kb rules [-p project / --all] [-f path] [import] [core]` | the rules that apply here (§2.11), or only to a file (§2.14); share rule files written for one agent; mark core rules (§2.19) |
 | `kb update <id> -m <why> [...] [-e evidence]` | new revision of an entry |
 | `kb verify <id> --confirm / --dispute -e ...` | record a check (any agent) |
 | `kb deprecate <id> -m ...`, `kb resolve` (human) | retire or decide |

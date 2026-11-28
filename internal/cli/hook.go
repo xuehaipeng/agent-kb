@@ -74,9 +74,9 @@ func (a *App) cmdHook(args []string) int {
 		// Rules are pushed into the session; everything else is pulled. Both
 		// the rules and the brief follow the session's project: outside any
 		// project that is the global scope only, never every project.
-		// A subagent's own SessionStart (after it compacts): it gets the
-		// complete rule set, like at its start. Nothing is assumed about
-		// what it loads natively.
+		// A subagent's own SessionStart (after it compacts): it gets every
+		// rule that applies (within the cap and budget), like at its start.
+		// Nothing is assumed about what it loads natively.
 		if in.AgentID != "" {
 			if d, err := s.AgentDelivery(kb.SurfaceSessionStart); err == nil {
 				fmt.Fprint(a.Stdout, d.Text)

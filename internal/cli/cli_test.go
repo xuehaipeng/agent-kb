@@ -2157,7 +2157,7 @@ func TestNativeRulesAndSubagentDelivery(t *testing.T) {
 		"claude installation: capture full; rule refresh hook off",
 		"main-k [kubedl]", "main: current; via session-start on SessionStart:resume, universal rules from the managed file",
 		"agent-Explore (Explore): STALE: it has ", "refreshed at its next start or compaction",
-		"subagents: SubagentStart gives each one the complete rule set",
+		"subagents: SubagentStart gives each one every rule that applies here",
 	}, []string{"before its next tool call"})
 
 	// Fallback: when the file is missing or stale, the hook delivers the
@@ -3555,4 +3555,88 @@ func must2(v string, err error) string {
 		panic(err)
 	}
 	return v
+}
+
+// The reproduction from issue #11 through the real hook: a project with 45
+// rules of its own and two user-wide rules. The managed rules file delivers
+// the user-wide rules to the main agent, and status counts them as such, not
+// as left out. A subagent (Explore loads no instruction file) gets a
+// user-wide rule only once it is core.
+func TestCoreRulesThroughTheHooks(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	must(t, "", "install", "claude")
+	os.Chdir(repo)
+	for i := 0; i < 45; i++ {
+		must(t, "claude-code", "add", "rule", fmt.Sprintf("Project rule %02d about module %02d", i, i), "-d", "agreed", "-e", "user said so")
+	}
+	out := must(t, "claude-code", "add", "rule", "Answer in the language the user writes in", "-d", "user-wide", "-e", "user said so", "--global", "--core")
+	lang := strings.TrimSpace(strings.Fields(strings.SplitN(out, "added ", 2)[1])[0])
+	out = must(t, "claude-code", "add", "rule", "Never push without asking", "-d", "user-wide", "-e", "user said so", "--global")
+	push := strings.TrimSpace(strings.Fields(strings.SplitN(out, "added ", 2)[1])[0])
+	native, _ := os.ReadFile(filepath.Join(home, ".claude", "rules", "kb.md"))
+	if !strings.Contains(string(native), "Answer in the language") || !strings.Contains(string(native), "Never push without asking") {
+		t.Fatalf("managed rules file:\n%s", native)
+	}
+	subagent := func() string {
+		t.Helper()
+		out, _, code := kbRun(t, "claude-code", `{"session_id":"s","hook_event_name":"SubagentStart","agent_id":"a1","agent_type":"Explore","cwd":"`+repo+`"}`, "hook", "claude")
+		if code != 0 {
+			t.Fatalf("hook exit %d", code)
+		}
+		return out
+	}
+	status := func() map[string]any {
+		t.Helper()
+		var st map[string]any
+		if err := json.Unmarshal([]byte(must(t, "", "status", "--json")), &st); err != nil {
+			t.Fatal(err)
+		}
+		d, _ := st["rules_delivery"].(map[string]any)
+		return d
+	}
+	d := status()
+	if d["native"] != 2.0 || d["omitted_by_count"] != 5.0 || d["rendered"] != 40.0 || d["core"] != 1.0 || d["core_omitted"] != 0.0 {
+		t.Fatalf("status before marking: %v", d)
+	}
+	if sub := subagent(); !strings.Contains(sub, "Answer in the language") || strings.Contains(sub, "Never push without asking") {
+		t.Fatalf("subagent should get the core rule and not the other global rule:\n%s", sub)
+	}
+	main, _, _ := kbRun(t, "claude-code", `{"session_id":"s","hook_event_name":"SessionStart","source":"startup","cwd":"`+repo+`"}`, "hook", "claude")
+	if strings.Contains(main, "Answer in the language") || strings.Contains(main, "Never push without asking") || strings.Count(main, "\n- Project rule") != 40 {
+		t.Fatalf("main agent: the managed file holds the user-wide rules, the hook the project's:\n%s", main)
+	}
+
+	if out := must(t, "claude-code", "rules", "core", push, "-m", "the user wants it everywhere"); !strings.Contains(out, push+" is core") {
+		t.Fatalf("mark: %s", out)
+	}
+	if out := must(t, "claude-code", "rules", "core", push); !strings.Contains(out, "already core") {
+		t.Fatalf("mark twice: %s", out)
+	}
+	if sub := subagent(); !strings.Contains(sub, "Never push without asking") || !strings.Contains(sub, "Answer in the language") {
+		t.Fatalf("subagent after marking:\n%s", sub)
+	}
+	list := must(t, "", "rules", "core")
+	for _, want := range []string{lang, push, "session start delivers 2 of the 2 that apply (2 through Claude Code's managed rules file); each subagent gets 2"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("kb rules core: missing %q\n%s", want, list)
+		}
+	}
+	if out := must(t, "", "rules", "--all-rules"); strings.Count(out, "(core)") != 2 {
+		t.Fatalf("kb rules --all-rules should label the core:\n%s", out)
+	}
+	// Marking is not an edit: no new revision, so the rule stays verified.
+	if out := must(t, "", "show", push); !strings.Contains(out, "core rule:") || strings.Contains(out, "updated to rev") || !strings.Contains(out, "verified") {
+		t.Fatalf("kb show:\n%s", out)
+	}
+	if out := must(t, "claude-code", "rules", "core", "--remove", push); !strings.Contains(out, "no longer core") {
+		t.Fatalf("remove: %s", out)
+	}
+	if _, errs, code := kbRun(t, "claude-code", "", "rules", "core", "aiproxy/conventions/project-rule-00-about-module-00"); code == 0 || !strings.Contains(errs, "only global rules") {
+		t.Fatalf("a project rule cannot be core: exit %d %s", code, errs)
+	}
+	if _, errs, code := kbRun(t, "claude-code", "[]", "add", "rule", "--from", "-", "--core"); code == 0 || !strings.Contains(errs, "kb rules core") {
+		t.Fatalf("--core with --from: exit %d %s", code, errs)
+	}
 }

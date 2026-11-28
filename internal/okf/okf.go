@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -77,15 +78,19 @@ type Meta struct {
 	Projects    StringList `yaml:"projects"` // for global entries: projects they apply to
 	// AppliesTo makes a rule conditional: it applies only when matching
 	// files are worked on. It is not `resources` (what a claim depends on).
-	AppliesTo  *Applicability `yaml:"applies_to"`
-	Generated  Event          `yaml:"generated"`
-	Updated    *Event         `yaml:"updated"` // last content update (revision > 1)
-	Verified   []Event        `yaml:"verified"`
-	StaleAfter string         `yaml:"stale_after"`
-	StaleBasis string         `yaml:"stale_basis"` // what stale_after was derived from when not from a check of the code
-	Sources    []Source       `yaml:"sources"`
-	Supersedes StringList     `yaml:"supersedes"`
-	Review     *Review        `yaml:"review"`
+	AppliesTo *Applicability `yaml:"applies_to"`
+	// Core marks a global rule as one of the user-wide rules that give way
+	// last when a delivery has to leave rules out. It is a delivery
+	// priority, not content: setting it makes no new revision.
+	Core       bool       `yaml:"core"`
+	Generated  Event      `yaml:"generated"`
+	Updated    *Event     `yaml:"updated"` // last content update (revision > 1)
+	Verified   []Event    `yaml:"verified"`
+	StaleAfter string     `yaml:"stale_after"`
+	StaleBasis string     `yaml:"stale_basis"` // what stale_after was derived from when not from a check of the code
+	Sources    []Source   `yaml:"sources"`
+	Supersedes StringList `yaml:"supersedes"`
+	Review     *Review    `yaml:"review"`
 }
 
 // Applicability scopes a rule to files matching path patterns.
@@ -184,6 +189,9 @@ func New(m Meta, body string) *Doc {
 	if m.AppliesTo != nil && len(m.AppliesTo.Paths) > 0 {
 		d.Set("applies_to", AppliesNode(m.AppliesTo))
 	}
+	if m.Core {
+		d.SetBool("core", true)
+	}
 	if len(m.Supersedes) > 0 {
 		d.Set("supersedes", flowList(m.Supersedes))
 	}
@@ -245,6 +253,11 @@ func (d *Doc) Set(key string, val *yaml.Node) {
 
 // SetString is Set for a plain scalar.
 func (d *Doc) SetString(key, val string) { d.Set(key, str(val)) }
+
+// SetBool is Set for a boolean.
+func (d *Doc) SetBool(key string, val bool) {
+	d.Set(key, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(val)})
+}
 
 // Has reports whether a top-level key is present.
 func (d *Doc) Has(key string) bool {

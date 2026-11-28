@@ -46,8 +46,11 @@ Rules (always-on conventions, delivered at session start):
                                      everywhere; --all lists every project's for inspection), plus proposed ones
            [--all-rules]             include rules a delivery cap leaves out (session start and MCP instructions
                                      are fitted to a size budget; kb status shows what was delivered)
-  kb add rule "<instruction>" -d <why> -e "user said so" [--global] [--when <glob>]...
+  kb add rule "<instruction>" -d <why> -e "user said so" [--global [--core]] [--when <glob>]...
            --when makes it conditional: left out of session start, shown by kb rules -f <path> and kb search -f <path>
+  kb rules core [<id>... [--remove] [-m why]]   list the core rules, or mark global rules as core: when a
+                                     delivery cannot hold every rule, core rules are left out last (after other
+                                     global rules and after project rules)
   kb rules -f <path>...              rules that apply only to these files
   kb rules --delivery                how rules reach Claude Code here: the managed rules file, the hooks, and what
                                      each recent session and subagent last received
@@ -540,6 +543,7 @@ func (a *App) cmdAdd(args []string) error {
 	var global bool
 	var from string
 	f.boolean(&global, "store in the global scope shared by all projects (hub)", "global")
+	f.boolean(&in.Core, "global rule only: a core rule, the last to be left out when a delivery cannot hold every rule", "core")
 	f.boolean(&in.Force, "skip duplicate check", "force")
 	f.boolean(&in.NewProject, "allow creating the --project if it does not exist yet", "new-project")
 	f.str(&from, "", "seed many entries from a JSON array or JSON lines file (- for stdin)", "from")
@@ -560,6 +564,9 @@ func (a *App) cmdAdd(args []string) error {
 		in.AppliesTo = &okf.Applicability{Paths: paths}
 	}
 	if from != "" {
+		if in.Core {
+			return errors.New("--core marks one rule; after seeding, mark the rules that must reach every session with 'kb rules core <id>...'")
+		}
 		if len(pos) > 0 {
 			in.Type = pos[0] // default type for items that omit it
 		}

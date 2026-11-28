@@ -72,6 +72,8 @@ type Delivery struct {
 	OmittedByCount int      `json:"omitted_by_count"`    // left out by the rule-count cap
 	OmittedBySize  int      `json:"omitted_by_size"`     // left out to fit the budget
 	Native         int      `json:"native"`              // not in this payload: delivered by the managed rules file
+	Core           int      `json:"core"`                // core rules among Applicable
+	CoreOmitted    int      `json:"core_omitted"`        // core rules neither in the payload nor in the managed rules file
 	BriefLines     int      `json:"brief_lines"`         // health lines in the payload
 	BriefOmitted   int      `json:"brief_lines_omitted"` // health lines left out to fit the budget
 	Text           string   `json:"-"`                   // the payload itself
@@ -121,10 +123,14 @@ const briefOmittedNotice = "kb: health notes were left out to fit the context bu
 // planDelivery fits prefix + rules + brief into budget. It is pure: the same
 // inputs give the same payload, so 'kb status' can report exactly what the
 // hook delivers. Whole lines only: a rule line is never split, and neither
-// is a character. When the payload is too big, brief lines go first (lowest
-// priority first, replaced by a one-line notice), then rules from the end:
-// global rules before project rules, as the count cap does. The omission
-// notice is part of the payload and is counted.
+// is a character. rs is the uncapped rule set (AllRules): the planner
+// applies the count cap itself, after leaving out what the managed rules
+// file delivers, so rules that never enter the payload take none of its
+// slots. When the payload is too big, brief lines go first (lowest priority
+// first, replaced by a one-line notice), then rules from the end in the
+// count cap's order: global rules that are not core, then project rules,
+// then core rules. The omission notice is part of the payload and is
+// counted, and it says when core rules are among what was left out.
 //
 // Rules the managed rules file holds (o.native) are left out: that file
 // delivers them. Only rules actually in the file count: one cut from it to
@@ -140,7 +146,14 @@ func (s *Store) planDelivery(surface string, budget int, prefix string, rs RuleS
 
 // planDeliveryRules is planDelivery that also names the rules in the payload.
 func (s *Store) planDeliveryRules(surface string, budget int, prefix string, rs RuleSet, brief []string, o planOpts) (Delivery, []string) {
-	d := Delivery{Surface: surface, Scope: rs.Scope, Unit: ContextUnit, Budget: budget, Applicable: rs.Applicable(), OmittedByCount: rs.Omitted}
+	d := Delivery{Surface: surface, Scope: rs.Scope, Unit: ContextUnit, Budget: budget, Applicable: rs.Applicable(), Core: rs.CoreOmitted}
+	for _, n := range rs.Global {
+		if IsCore(n) {
+			d.Core++
+		}
+	}
+	// A payload names conditional rules, it does not list them.
+	rs.ShowConditional = false
 	if len(o.native) > 0 {
 		var kept []*Node
 		for _, n := range rs.Global {
@@ -153,15 +166,22 @@ func (s *Store) planDeliveryRules(surface string, budget int, prefix string, rs 
 		}
 		rs.Global = kept
 	}
+	rs = capRules(rs, maxDeliveredRules)
+	d.OmittedByCount = rs.Omitted
 	size := ContextLen
 	if o.measure != nil {
 		size = o.measure
 	}
-	nS, nG, nB := len(rs.Scoped), len(rs.Global), len(brief)
+	core, rest := splitCore(rs.Global)
+	nS, nC, nR, nB := len(rs.Scoped), len(core), len(rest), len(brief)
+	globals := func() []*Node {
+		return append(append(make([]*Node, 0, nC+nR), core[:nC]...), rest[:nR]...)
+	}
 	build := func() string {
 		t := rs
-		t.Scoped, t.Global, t.Pending = rs.Scoped[:nS], rs.Global[:nG], nil
-		t.Omitted = rs.Omitted + (len(rs.Scoped) - nS) + (len(rs.Global) - nG)
+		t.Scoped, t.Global, t.Pending = rs.Scoped[:nS], globals(), nil
+		t.Omitted = rs.Omitted + (len(rs.Scoped) - nS) + (len(core) - nC) + (len(rest) - nR)
+		t.CoreOmitted = rs.CoreOmitted + (len(core) - nC)
 		var b strings.Builder
 		b.WriteString(prefix)
 		if rules := s.RenderRules(t, false); rules != "" {
@@ -184,18 +204,22 @@ func (s *Store) planDeliveryRules(surface string, budget int, prefix string, rs 
 		nB--
 		text = build()
 	}
-	for !fits() && nS+nG > 0 {
-		if nG > 0 {
-			nG--
-		} else {
+	for !fits() && nS+nC+nR > 0 {
+		switch {
+		case nR > 0:
+			nR--
+		case nS > 0:
 			nS--
+		default:
+			nC--
 		}
 		text = build()
 	}
 	d.Text, d.Size = text, size(text)
-	d.Rendered = nS + nG
+	d.Rendered = nS + nC + nR
+	d.CoreOmitted = rs.CoreOmitted + (len(core) - nC)
 	var ids []string
-	for _, n := range append(append([]*Node{}, rs.Scoped[:nS]...), rs.Global[:nG]...) {
+	for _, n := range append(append([]*Node{}, rs.Scoped[:nS]...), globals()...) {
 		ids = append(ids, n.ID)
 	}
 	d.OmittedBySize = len(rs.Scoped) + len(rs.Global) - d.Rendered
@@ -207,7 +231,7 @@ func (s *Store) planDeliveryRules(surface string, budget int, prefix string, rs 
 // SessionStartDelivery plans what the SessionStart hook prints for the
 // session's own scope: the rules that apply, then the health brief.
 func (s *Store) SessionStartDelivery(me Actor) (Delivery, error) {
-	rs, err := s.Rules(nil, false)
+	rs, err := s.AllRules(nil, false)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -238,7 +262,7 @@ func (s *Store) nativeRuleIDs() map[string]bool {
 // file here: a subagent may not load it (Explore, Plan and agents that omit
 // CLAUDE.md do not), and an agent that loaded it has the old version.
 func (s *Store) AgentDelivery(surface string) (Delivery, error) {
-	rs, err := s.Rules(nil, false)
+	rs, err := s.AllRules(nil, false)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -258,7 +282,7 @@ func (s *Store) AgentDelivery(surface string) (Delivery, error) {
 // MCPInstructionsDelivery plans the server's `instructions`: the fixed
 // guidance (always kept) followed by the rules that apply.
 func (s *Store) MCPInstructionsDelivery(base string) (Delivery, error) {
-	rs, err := s.Rules(nil, false)
+	rs, err := s.AllRules(nil, false)
 	if err != nil {
 		return Delivery{Surface: SurfaceMCPInstructions, Unit: ContextUnit, Budget: MCPInstructionsBudget, Text: base, Size: ContextLen(base)}, err
 	}
