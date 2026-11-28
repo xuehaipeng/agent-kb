@@ -31,3 +31,6 @@ Append-only record of changes made through `kb`. Newest last. Do not edit.
 - [2026-11-28T08:40:30Z] add facts/claude-code-copies-earlier-messages-into-forked by claude-code - Claude Code copies earlier messages into forked or continued transcripts with their original uuid
 - [2026-11-28T08:40:30Z] add facts/codex-records-each-thread-s-memory-eligibility-in-state-5 by claude-code - Codex records each thread's memory eligibility in state_5.sqlite threads.memory_mode
 - [2026-11-28T08:40:30Z] add facts/codex-forks-point-at-the-parent-rollout-instead-of-copying by claude-code - Codex forks point at the parent rollout instead of copying its items
+- [2026-11-28T13:11:46Z] update facts/codex-memory-stores-per-session-rollout-summaries-carry by claude-code - rev 2: header is plain key: value lines, and git_branch is optional (Codex review of PR #12)
+- [2026-11-28T13:11:46Z] update facts/codex-records-each-thread-s-memory-eligibility-in-state-5 by claude-code - rev 2: the rollout header can carry an initial memory_mode; SQLite holds the current one (Codex review of PR #14)
+- [2026-11-28T13:11:46Z] update facts/codex-forks-point-at-the-parent-rollout-instead-of-copying by claude-code - rev 2: forks without history_base copy the parent's messages (Codex review of PR #14)

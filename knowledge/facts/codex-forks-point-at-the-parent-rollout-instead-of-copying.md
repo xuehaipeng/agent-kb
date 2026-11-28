@@ -1,7 +1,7 @@
 ---
 type: Fact
-title: Codex forks point at the parent rollout instead of copying its items
-description: A forked rollout's session_meta has forked_from_id and history_base {thread_id, end_byte_offset, end_ordinal_exclusive}; the parent's items are not repeated in it
+title: Codex forks with history_base point at the parent rollout; forks without it copy the parent's messages
+description: A fork whose session_meta has history_base {thread_id, end_byte_offset, end_ordinal_exclusive} does not repeat the parent's items; a fork without history_base can start with a verbatim copy of them
 status: stable
 resources: [internal/extract/extract.go]
 generated: {by: claude-code, at: "2026-11-28T08:40:30Z", commit: 3279f236486e}
@@ -12,6 +12,14 @@ verified:
     rev: 1
     commit: 3279f236486e
     evidence: inspected session_meta and item counts of local Codex rollouts on 2026-11-28
-stale_after: "2027-02-26T08:40:30Z"
+  - by: claude-code
+    at: "2026-11-28T13:11:46Z"
+    result: confirmed
+    rev: 2
+    commit: 5cf8fd121dd6
+    evidence: 'compared the leading user/assistant messages of each local Codex fork with its parent rollout on 2026-11-28: 16 identical for the fork without history_base, 0 for one with it; the Codex review of PR #14 reported the same 16-message match'
+stale_after: "2027-02-26T13:11:46Z"
+revision: 2
+updated: {by: claude-code, at: "2026-11-28T13:11:46Z", rev: 2, commit: 5cf8fd121dd6, evidence: 'forks without history_base copy the parent''s messages (Codex review of PR #14)'}
 ---
-Seen in local Codex 0.169.0 forks with history_mode 'paginated': for example forked_from_ordinal_exclusive 67 with only 14 response_items in the fork. Reading a Codex fork from offset 0 therefore does not resend the parent's turns, but the fork's turns arrive without the parent's context unless history_base is followed. One older fork had forked_from_id but no history_base; whether it copied is unknown. Claude Code differs: its forks copy the messages (see the fact on copied transcript messages).
+Local Codex rollouts, 2026-11-28. Forks with history_mode 'paginated' and a history_base (0.169 and 0.171 alphas) do not repeat the parent: one had forked_from_ordinal_exclusive 67 and only 14 response_items, and another shared no leading messages with its parent. A 0.171.0-alpha.13.2 fork with forked_from_id but no history_base began with its parent's first 16 user/assistant messages, identical in role and text (16 of its 18). So reading a Codex fork from offset 0 resends the parent's turns unless history_base is present. Codex message lines carry no per-message uuid, so de-duplicating copied Codex turns needs another key, such as forked_from_id with the copied count, or content hashes. Claude Code forks always copy (see the fact on copied transcript messages).
