@@ -133,12 +133,13 @@ func (s *Store) nativeRuleSet() (RuleSet, error) {
 }
 
 // universalRules are the always-on global rules without a project
-// restriction (hub mode; a repo bundle has no global scope).
+// restriction (hub mode; a repo bundle has no global scope), uncapped:
+// the managed rules file is planned from them, and the planner caps.
 func (s *Store) universalRules() (RuleSet, error) {
 	if !s.Hub {
 		return RuleSet{Scope: "repository"}, nil
 	}
-	rs, err := s.Rules([]string{GlobalProject}, false)
+	rs, err := s.AllRules([]string{GlobalProject}, false)
 	rs.Scoped, rs.Project, rs.Pending = nil, "", nil
 	return rs, err
 }
@@ -178,7 +179,9 @@ func (s *Store) NativeRulesActive() (path string, active bool) {
 
 // RuleDigest identifies the set of rules an agent should have: every rule
 // that applies, by id and revision. It changes when a rule is added,
-// removed, rewritten or re-scoped, however the rules are delivered.
+// removed, rewritten or re-scoped, however the rules are delivered, and
+// when a rule becomes core or stops being core, which changes what a capped
+// delivery holds.
 func (s *Store) RuleDigest() string {
 	rs, err := s.AllRules(nil, false)
 	if err != nil {
@@ -188,7 +191,11 @@ func (s *Store) RuleDigest() string {
 	for _, group := range [][]*Node{rs.Scoped, rs.Global, rs.Conditional} {
 		for _, n := range group {
 			m := n.Meta()
-			keys = append(keys, n.ID+"@"+itoa(m.Rev())+":"+m.Title+"|"+m.Description)
+			key := n.ID + "@" + itoa(m.Rev()) + ":" + m.Title + "|" + m.Description
+			if IsCore(n) {
+				key += "|core"
+			}
+			keys = append(keys, key)
 		}
 	}
 	sort.Strings(keys)
@@ -358,7 +365,15 @@ func (s *Store) RenderDeliveryDiagnostics() string {
 	default:
 		fmt.Fprintf(&b, "managed rules file: %s is missing or out of date, so SessionStart delivers every rule itself (fallback); 'kb install claude' or the next rule change rewrites it\n", path)
 	}
-	b.WriteString("subagents: SubagentStart gives each one the complete rule set; nothing is assumed about what a subagent loads itself, and a fork inherits its parent's context\n")
+	if d, err := s.AgentDelivery(SurfaceSubagentStart); err == nil && d.Omitted() > 0 {
+		fmt.Fprintf(&b, "subagents: SubagentStart gives each one %d of the %d rules that apply here (the same rule cap and budget as session start; core rules give way last", d.Rendered, d.Applicable)
+		if d.CoreOmitted > 0 {
+			fmt.Fprintf(&b, ", and %d core rule(s) do not fit", d.CoreOmitted)
+		}
+		b.WriteString("); nothing is assumed about what a subagent loads itself, and a fork inherits its parent's context\n")
+	} else {
+		b.WriteString("subagents: SubagentStart gives each one every rule that applies here; nothing is assumed about what a subagent loads itself, and a fork inherits its parent's context\n")
+	}
 	states := s.DeliveryStates(5)
 	if len(states) == 0 {
 		b.WriteString("recent sessions: none recorded\n")

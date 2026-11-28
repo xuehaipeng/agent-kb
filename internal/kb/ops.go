@@ -33,6 +33,9 @@ type AddInput struct {
 	// AppliesTo makes a rule conditional on the files being worked on; it
 	// is then kept out of always-on delivery.
 	AppliesTo *okf.Applicability
+	// Core marks a global rule as core (see SetCore). Nothing sets it on
+	// its own: importers and extraction never do.
+	Core bool
 
 	// SourceOnly marks a claim ingested from a source (a memory or rule
 	// file) rather than checked against the code now. No commit is recorded
@@ -239,6 +242,11 @@ func (s *Store) Add(in AddInput) (*AddResult, error) {
 			return nil, fmt.Errorf("applies_to: %w", err)
 		}
 	}
+	if in.Core {
+		if err := s.coreEligible(tk, project, in.AppliesTo); err != nil {
+			return nil, err
+		}
+	}
 	unlock, err := s.Lock()
 	if err != nil {
 		return nil, err
@@ -329,6 +337,7 @@ func (s *Store) Add(in AddInput) (*AddResult, error) {
 		meta.Projects = cleanList(in.Projects)
 	}
 	meta.AppliesTo = in.AppliesTo
+	meta.Core = in.Core
 	if in.Evidence != "" {
 		meta.Status = "stable"
 		meta.Verified = []okf.Event{{By: in.Actor.String(), At: now.Format(time.RFC3339), Result: ResultConfirmed, Rev: 1, Commit: head, Evidence: in.Evidence}}
@@ -683,6 +692,68 @@ func (s *Store) Deprecate(ref, reason string, actor Actor) (*Node, error) {
 		return nil, err
 	}
 	return n, s.recordChange("deprecate", n.ID, actor, reason)
+}
+
+// coreEligible says why an entry of this type, project and condition cannot
+// be a core rule, or nil when it can.
+func (s *Store) coreEligible(typeKey, project string, applies *okf.Applicability) error {
+	switch {
+	case !s.Hub:
+		return errors.New("core rules are global rules, and a repository bundle has no global scope")
+	case !s.Cfg.AlwaysOn(typeKey):
+		return fmt.Errorf("only rules can be core: a %s is not delivered to agents", typeKey)
+	case project != GlobalProject:
+		return errors.New("only global rules can be core: a project's rules already come before global ones (add the rule with --global to make it core)")
+	case applies != nil && len(applies.Paths) > 0:
+		return errors.New("a conditional rule cannot be core: it applies only to matching files and is never delivered at session start")
+	}
+	return nil
+}
+
+// SetCore marks a global rule as core, or removes the mark. Core rules are
+// the last to be left out when a delivery cannot hold every rule that
+// applies: after global rules that are not core and after project rules.
+// The mark is a delivery priority, not content, so it makes no new revision
+// and leaves trust and deadlines alone. It reports whether anything changed.
+func (s *Store) SetCore(ref string, core bool, reason string, actor Actor) (*Node, bool, error) {
+	if actor.Zero() {
+		return nil, false, ErrNoActor
+	}
+	unlock, err := s.Lock()
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+	s.Invalidate()
+	n, err := s.Get(ref)
+	if err != nil {
+		return nil, false, err
+	}
+	if core {
+		if err := s.coreEligible(n.TypeKey, n.Project, n.Meta().AppliesTo); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", n.ID, err)
+		}
+		if s.TrustStatic(n, s.supersededIndex()).State == StateDeprecated {
+			return nil, false, fmt.Errorf("%s is deprecated", n.ID)
+		}
+	}
+	if n.Meta().Core == core {
+		return n, false, nil
+	}
+	op, detail := "core", "marked core"
+	if core {
+		n.Doc.SetBool("core", true)
+	} else {
+		n.Doc.Delete("core")
+		op, detail = "uncore", "no longer core"
+	}
+	if r := oneLine(reason, 300); r != "" {
+		detail += ": " + r
+	}
+	if err := s.writeNode(n); err != nil {
+		return nil, false, err
+	}
+	return n, true, s.recordChange(op, n.ID, actor, detail)
 }
 
 // applyStatus keeps OKF `status` consistent with the derived trust state.

@@ -19,6 +19,9 @@ func (a *App) cmdRules(args []string) error {
 	if len(args) > 0 && args[0] == "import" {
 		return a.cmdRulesImport(args[1:])
 	}
+	if len(args) > 0 && args[0] == "core" {
+		return a.cmdRulesCore(args[1:])
+	}
 	f := newFlags("rules")
 	a.globals(f)
 	var projects []string
@@ -84,6 +87,58 @@ func (a *App) cmdRules(args []string) error {
 			a.out("(every project's rules, for inspection; a session gets only the rules of its own project plus the global ones that apply to it)\n")
 		case len(projects) == 0 && s.Project == "":
 			a.out("(not inside a project: these are the global rules that apply everywhere; kb rules -p <project> adds a project's, --all lists every project's)\n")
+		}
+	}
+	return nil
+}
+
+// cmdRulesCore lists the core rules, or marks rules as core (--remove
+// clears the mark). Core rules are the user-wide rules that give way last
+// when a delivery cannot hold every rule that applies.
+func (a *App) cmdRulesCore(args []string) error {
+	f := newFlags("rules core")
+	a.globals(f)
+	var remove bool
+	var reason string
+	f.boolean(&remove, "remove the core mark", "remove")
+	f.str(&reason, "", "why (recorded in the log)", "m", "reason")
+	pos, err := f.parse(args)
+	if err != nil {
+		return err
+	}
+	s, err := a.store()
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		if remove {
+			return errors.New("usage: kb rules core --remove <id>... [-m why]")
+		}
+		me, _ := a.actor()
+		a.out("%s", s.RenderCoreRules(me))
+		return nil
+	}
+	me, err := a.actor()
+	if err != nil {
+		return err
+	}
+	for _, ref := range pos {
+		n, changed, err := s.SetCore(ref, !remove, reason, me)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !changed && remove:
+			a.out("%s is not core\n", n.ID)
+		case !changed:
+			a.out("%s is already core\n", n.ID)
+		case remove:
+			a.out("%s is no longer core\n", n.ID)
+		default:
+			a.out("%s is core\n", n.ID)
+			if t := s.Trust(n); !t.Trusted() {
+				a.out("note: it is %s, so no surface delivers it until it is confirmed ('kb verify %s --confirm -e ...')\n", t.State, n.ID)
+			}
 		}
 	}
 	return nil
