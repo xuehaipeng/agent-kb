@@ -144,6 +144,8 @@ kb rules -f src/api/users.ts                    # rules that apply only to this 
 kb add rule "Migrations are forward-only" -d "no down migrations" -e "user said so" --when "db/migrations/**"
 kb add rule "Use pnpm, never npm" -d "lockfile is pnpm-lock.yaml" -e "user said so"
 kb add rule "Write commit messages in English" -d "team convention" -e "user said so" --global
+kb rules core global/conventions/write-commit-messages-in-english   # a core rule: left out last when rules don't all fit
+kb rules core                                   # list the core rules and how many reach a session and a subagent here
 kb rules import                                 # ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md (global)
                                                 # + CLAUDE.md, GEMINI.md, .claude/rules, .cursor/rules, .agents/rules (this project)
 kb extract --scan memories                      # Claude Code, Codex, Hermes and Antigravity memory files (changed ones only)
@@ -194,7 +196,7 @@ stray project.
 
 | Agent | How rules arrive |
 |---|---|
-| Claude Code | global rules in `~/.claude/rules/kb.md`, which Claude Code loads itself (also after compaction); the `SessionStart` hook prints the session's project rules; `SubagentStart` gives every subagent the full set |
+| Claude Code | global rules in `~/.claude/rules/kb.md`, which Claude Code loads itself (also after compaction); the `SessionStart` hook prints the session's project rules; `SubagentStart` gives every subagent the rules that apply (within the same cap and budget) |
 | Codex, Antigravity | global rules inside the managed block of `~/.codex/AGENTS.md` / `~/.gemini/GEMINI.md` (refreshed on every rule change); project rules via `kb rules`, as the pointer says |
 | MCP clients (Cursor, Hermes) | the server's `instructions` |
 | Hermes | the skill runs `kb rules -p <project>` |
@@ -239,9 +241,22 @@ Pushed output has a size budget. Claude Code replaces a hook's output with a
 short preview once it passes 10,000 characters, so the session-start payload
 (rules, ids, headings and the health brief together) is fitted to 9,000, and
 the MCP `instructions` to the same figure. When it doesn't fit, health lines
-give way first, then global rules, then project rules; a notice says how many
-were left out, `kb rules --all-rules` lists them, and `kb status` shows what
-session start delivered (`rules_delivery` in `--json`).
+give way first, then global rules, then project rules, then core rules; a
+notice says how many were left out, `kb rules --all-rules` lists them, and
+`kb status` shows what session start delivered (`rules_delivery` in
+`--json`). The same order applies to the 40-rule cap, which counts only the
+rules a payload carries: those Claude Code loads from its managed rules file
+take no slot.
+
+**Core rules.** A project with many rules of its own would otherwise crowd
+out your user-wide preferences, above all for subagents such as Explore,
+which load no instruction file and get rules only from the hook. Mark the few
+global rules that must reach every session as core (`kb add rule ...
+--global --core`, or `kb rules core <id>...`; `--remove` clears it). Nothing
+marks a rule core on its own, imports included, and marking is not an edit:
+the rule keeps its revision and its verification. If the core alone does not
+fit, the payload and `kb status` say so instead of claiming every rule
+arrived: shorten those rules or mark fewer.
 
 A rule can be conditional: it applies only when matching files are worked on
 (`--when <glob>`, or imported from a path-scoped rule file). Conditional rules

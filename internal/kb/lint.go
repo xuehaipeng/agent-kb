@@ -121,6 +121,11 @@ func (s *Store) Lint(opt LintOptions) ([]Issue, error) {
 		if n.TypeKey == "review" && m.Review == nil {
 			add("error", p, "review is missing its 'review:' block")
 		}
+		if m.Core {
+			if err := s.coreEligible(n.TypeKey, n.Project, m.AppliesTo); err != nil {
+				add("warn", p, "'core' has no effect here: %v", err)
+			}
+		}
 		// Sources and footnotes.
 		ids := map[string]bool{}
 		for _, src := range m.Sources {

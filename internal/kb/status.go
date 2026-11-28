@@ -140,8 +140,8 @@ func (s *Store) StatusFor(o StatusOptions) (*StatusReport, error) {
 			}
 		}
 	}
-	if rs, err := s.Rules(o.Projects, o.AllProjects); err == nil {
-		r.Rules, r.RulesScope, r.RulesOmitted = rs.Applicable(), rs.Scope, rs.Omitted
+	if rs, err := s.AllRules(o.Projects, o.AllProjects); err == nil {
+		r.Rules, r.RulesScope, r.RulesOmitted = rs.Applicable(), rs.Scope, capRules(rs, maxDeliveredRules).Omitted
 		r.RulesConditional = len(rs.Conditional)
 		for _, n := range rs.Pending {
 			r.PendingRules = append(r.PendingRules, n.ID)
