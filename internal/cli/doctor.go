@@ -304,8 +304,11 @@ func sourceLine(src extract.SourceHealth) string {
 	var counts []string
 	if src.Files > 0 {
 		unit := "file(s)"
-		if src.Kind == "transcripts" {
+		switch {
+		case src.Kind == "transcripts":
 			unit = "transcript(s)"
+		case src.Adapter == "codex-session-summary":
+			unit = "session(s)"
 		}
 		counts = append(counts, fmt.Sprintf("%d %s, %d read", src.Files, unit, src.Imported))
 		if src.Changed > 0 {

@@ -963,18 +963,31 @@ answers it in one report.
   the hub. kb's hooks count whoever installed them: they find the store from
   the session's directory.
 - **One status per source**, the first that holds: `failed`, `unresolved`,
-  `disabled`, `unsupported`, `never_scanned`, `pending`, `up_to_date`,
-  `empty`, `absent`. Read state comes from different records:
+  `blocked`, `disabled`, `unsupported`, `never_scanned`, `pending`,
+  `up_to_date`, `empty`, `absent`. Read state comes from the record each
+  adapter keeps, compared the way the adapter compares it:
   - A transcript counts as read when its state record exists, and as complete
     when the recorded offset reached the file's size.
-  - A Claude memory file is compared with the import ledger's hash.
-  - A file the model imports is compared with the time of its last import.
-    That path keeps a hash of its own, which doctor does not recompute.
-  - A transcript counts only when a scan would route it to this store.
+  - A Claude memory file is compared with the import ledger's hash. A topic
+    that became a user note or empty after it was imported still counts: its
+    entry stays, and the scan flags a conflict for it.
+  - A Codex session (§2.10) is one unit, read from its newest summary in
+    either store and compared with the hash recorded for the session. A
+    session that ran outside every project here is counted, not imported.
+    The top-level files of the stores are aggregates of the same sessions,
+    left out on purpose while there are summaries.
+  - Any other file the model imports (Hermes, Antigravity, Codex before
+    summaries) is compared with the hash an import records for its whole
+    content.
+  - A transcript or Codex session counts only when a scan would route it to
+    this store.
   - In a repo bundle, other repositories' memory directories are counted, not
     listed.
-  - Files under a source's roots that no adapter reads, or that are longer
-    than an adapter reads, make it `unsupported`.
+  - `unsupported`: files under a source's roots that no adapter reads, or
+    that are larger than one import takes (they stay pending until smaller).
+  - `blocked`: a Claude memory directory imported into one project now
+    belongs to another. Every scan skips it until `--accept-conflicts` or a
+    mapping back settles it.
   - `failed` means the last background job of that kind recorded a failure.
     A hook passes each job it starts its kind (`KB_BACKGROUND_RUN`), and
     the job records its own outcome in `.kb/background/<kind>.json` (local).

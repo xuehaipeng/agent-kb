@@ -268,14 +268,83 @@ func TestDoctorHub(t *testing.T) {
 	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusUpToDate || cm.Imported != 1 || cm.LastImport == "" {
 		t.Fatalf("codex memory after the scan: %+v", cm)
 	}
-	// Files under the same roots that no adapter reads are unsupported,
-	// not "up to date".
-	os.MkdirAll(filepath.Join(mem, "rollout_summaries"), 0o755)
-	os.WriteFile(filepath.Join(mem, "rollout_summaries", "a.md"), []byte("thread_id: x\n"), 0o644)
-	r = doctorJSON(t)
-	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusUnsupported || cm.Unsupported != 1 {
-		t.Fatalf("unsupported codex memory: %+v", cm)
+	// Once Codex writes session summaries, they are what is read: one unit
+	// per session (a copy in the other store is read with it), routed to
+	// the project the session ran in. The top-level file is an aggregate of
+	// the same sessions, left out on purpose. A summary whose header names
+	// no cwd is read by nothing: unsupported, not "up to date".
+	summary := func(store, name, thread, cwd, text string) string {
+		dir := filepath.Join(home, ".codex", store, "rollout_summaries")
+		os.MkdirAll(dir, 0o755)
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte("thread_id: "+thread+"\nupdated_at: 2026-11-28T10:00:00Z\nrollout_path: /r/"+thread+".jsonl\ncwd: "+cwd+"\n\n"+text+"\n"), 0o644)
+		return p
 	}
+	ours := summary("memories", "2026-11-28-a.md", "t1", repo, "The aiproxy upstream retries need jitter, or they amplify throttling storms.")
+	summary("memories_v2", "2026-11-28-a-v2.md", "t1", repo, "The aiproxy upstream retries need jitter, or they amplify throttling storms.")
+	summary("memories", "2026-11-28-b.md", "t2", filepath.Join(base, "not-a-repo"), "A session outside any project.")
+	os.WriteFile(filepath.Join(mem, "rollout_summaries", "bad.md"), []byte("thread_id: x\n"), 0o644)
+	r = doctorJSON(t)
+	cm = r.source(t, "codex", "memory")
+	if cm.Adapter != "codex-session-summary" || cm.Status != extract.StatusUnsupported || cm.Unsupported != 1 || cm.Derived != 1 ||
+		cm.Files != 1 || cm.NeverImported != 1 || cm.OutOfScope != 1 || cm.Project != "" {
+		t.Fatalf("codex session summaries: %+v", cm)
+	}
+	// What cannot be read does not hide what can.
+	if p := r.problem("never scanned: 1 session(s) never read"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan codex-memory") {
+		t.Fatalf("unsupported files hid the unread session: %+v\n%s", p, r.dump())
+	}
+	os.Remove(filepath.Join(mem, "rollout_summaries", "bad.md"))
+	r = doctorJSON(t)
+	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusNeverScanned {
+		t.Fatalf("codex session never scanned: %+v", cm)
+	}
+	if p := r.problem("never scanned: 1 session(s) never read"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan codex-memory") {
+		t.Fatalf("never-scanned session problem: %+v\n%s", p, r.dump())
+	}
+	must(t, "", "extract", "--scan", "codex-memory", "--cmd", cmd)
+	if cm = doctorJSON(t).source(t, "codex", "memory"); cm.Status != extract.StatusUpToDate || cm.Imported != 1 {
+		t.Fatalf("codex session after the scan: %+v", cm)
+	}
+	// A changed summary is pending, by its content, until the next scan.
+	summary("memories", filepath.Base(ours), "t1", repo, "The aiproxy upstream retries need jitter and a cap.")
+	os.Remove(filepath.Join(home, ".codex", "memories_v2", "rollout_summaries", "2026-11-28-a-v2.md"))
+	r = doctorJSON(t)
+	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusPending || cm.Changed != 1 {
+		t.Fatalf("changed codex session: %+v", cm)
+	}
+	if p := r.problem("0 session(s) never read, 1 changed since kb read them"); p == nil || !strings.Contains(p.Fix, "schedule it") {
+		t.Fatalf("pending session problem: %+v\n%s", p, r.dump())
+	}
+	// A summary larger than one import takes is never sent: it stays
+	// pending, reported as such.
+	summary("memories", filepath.Base(ours), "t1", repo, strings.Repeat("Retry storms need jitter. ", 9000))
+	r = doctorJSON(t)
+	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusUnsupported || cm.TooLarge != 1 {
+		t.Fatalf("oversized codex session: %+v", cm)
+	}
+	if r.problem("larger than the 200 KiB one import takes") == nil {
+		t.Fatalf("no too-large problem:\n%s", r.dump())
+	}
+
+	// Memory read whole through the model (Hermes): a changed file is
+	// pending by its content; an oversized one is reported.
+	hermes := filepath.Join(home, ".hermes", "memories")
+	os.MkdirAll(hermes, 0o755)
+	os.WriteFile(filepath.Join(hermes, "MEMORY.md"), []byte("- Kubedl jobs pend forever unless their volcano queue exists first.\n"), 0o644)
+	must(t, "", "extract", "--scan", "hermes-memory", "--cmd", cmd)
+	if hm := doctorJSON(t).source(t, "hermes", "memory"); hm.Status != extract.StatusUpToDate || hm.Imported != 1 {
+		t.Fatalf("hermes memory after the scan: %+v", hm)
+	}
+	os.WriteFile(filepath.Join(hermes, "MEMORY.md"), []byte("- Kubedl jobs pend forever unless their volcano queue exists first; create it per team.\n"), 0o644)
+	if hm := doctorJSON(t).source(t, "hermes", "memory"); hm.Status != extract.StatusPending || hm.Changed != 1 {
+		t.Fatalf("changed hermes memory: %+v", hm)
+	}
+	os.WriteFile(filepath.Join(hermes, "USER.md"), []byte(strings.Repeat("A long note about the user. ", 9000)), 0o644)
+	if hm := doctorJSON(t).source(t, "hermes", "memory"); hm.Status != extract.StatusUnsupported || hm.TooLarge != 1 || hm.Files != 2 {
+		t.Fatalf("oversized hermes memory: %+v", hm)
+	}
+	os.RemoveAll(filepath.Join(home, ".hermes"))
 
 	// A memory directory two projects wrote to: unresolved, with the
 	// mapping command.
@@ -586,5 +655,74 @@ func TestDoctorKbOnPath(t *testing.T) {
 	}
 	if r := doctorJSON(t); r.Store.Executable != "" || r.problem("'kb' is not on this PATH") == nil {
 		t.Fatalf("kb missing from PATH: %+v", r.Store)
+	}
+}
+
+// What the Claude memory scan holds back is reported as held back: a topic
+// that turned private after it was imported keeps its entry and conflicts,
+// and a directory imported into one project and then given to another is
+// skipped by every scan until someone settles it.
+func TestDoctorClaudeMemoryHeldBack(t *testing.T) {
+	base, home := hubEnv(t)
+	aiproxy := mkRemoteRepo(t, base, "aiproxy")
+	kubedl := mkRemoteRepo(t, base, "kubedl")
+	must(t, "", "hub", "init")
+	for _, repo := range []string{aiproxy, kubedl} {
+		os.Chdir(repo)
+		must(t, "claude-code", "add", "fact", "Seed fact for "+filepath.Base(repo), "-d", "so the project exists")
+	}
+	os.Chdir(base)
+	pdir := filepath.Join(home, ".claude", "projects", "-x-aiproxy")
+	mem := filepath.Join(pdir, "memory")
+	os.MkdirAll(mem, 0o755)
+	os.WriteFile(filepath.Join(pdir, "s.jsonl"), []byte(`{"type":"user","cwd":"`+aiproxy+`","sessionId":"s","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	topic := filepath.Join(mem, "project_deploy.md")
+	os.WriteFile(topic, []byte("---\nname: deploy\ndescription: Aiproxy deploys on Tuesdays\ntype: project\n---\n\nReleases go out every Tuesday.\n"), 0o644)
+	must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model")
+	source := func(r *doctorReport) extract.SourceHealth {
+		t.Helper()
+		for _, s := range r.Sources {
+			if s.Location == mem {
+				return s
+			}
+		}
+		t.Fatalf("no source %s\n%s", mem, r.dump())
+		return extract.SourceHealth{}
+	}
+	if m := source(doctorJSON(t)); m.Status != extract.StatusUpToDate || m.Imported != 1 || m.Project != "aiproxy" {
+		t.Fatalf("imported: %+v", m)
+	}
+
+	// The topic is now a note about the user: its entry stays, so it is
+	// not left out of the count like a user memory that was never shared.
+	os.WriteFile(topic, []byte("---\nname: deploy\ndescription: The user deploys on Tuesdays\ntype: user\n---\n\nThe user deploys every Tuesday.\n"), 0o644)
+	if m := source(doctorJSON(t)); m.Files != 1 || m.Changed != 1 || m.Status == extract.StatusEmpty {
+		t.Fatalf("tracked topic turned private, before the scan: %+v", m)
+	}
+	must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model")
+	r := doctorJSON(t)
+	if m := source(r); m.Conflicts != 1 {
+		t.Fatalf("tracked topic turned private, after the scan: %+v", m)
+	}
+	if p := r.problem("1 source(s) in conflict"); p == nil || !strings.Contains(p.Fix, "--accept-conflicts") {
+		t.Fatalf("conflict problem: %+v\n%s", p, r.dump())
+	}
+
+	// The directory now belongs to kubedl: blocked, not "up to date".
+	must(t, "", "extract", "--map-root", mem+"=kubedl")
+	r = doctorJSON(t)
+	if m := source(r); m.Status != extract.StatusBlocked || m.Project != "kubedl" || !strings.Contains(m.Detail, "imported into aiproxy") {
+		t.Fatalf("remapped directory: %+v", m)
+	}
+	p := r.problem("imported into aiproxy, and the directory now belongs to kubedl")
+	if p == nil || !strings.Contains(p.Fix, "--accept-conflicts") || !strings.Contains(p.Fix, "--map-root "+displayDir(mem)+"=aiproxy") {
+		t.Fatalf("blocked problem: %+v\n%s", p, r.dump())
+	}
+	if out := must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model"); !strings.Contains(out, "skipped") {
+		t.Fatalf("the scan was not blocked: %s", out)
+	}
+	must(t, "", "extract", "--scan", "claude-memory", "--accept-conflicts", "--cmd", "/nonexistent/model")
+	if m := source(doctorJSON(t)); m.Status == extract.StatusBlocked {
+		t.Fatalf("still blocked after the fix: %+v", m)
 	}
 }
