@@ -245,9 +245,13 @@ Rev 2 shares all three.
     reported, not imported.
   - Each session goes to the project of its `cwd`, found the way
     `--scan codex` finds it (in a repo bundle: only sessions that ran inside
-    the repository). A session whose `cwd` belongs to no project, such as a
-    removed worktree or a directory outside any repository, is listed by
-    directory and not imported. It is never sent to `global`.
+    the repository). It is imported through a store attached to that
+    repository, so a project the import creates records it. Every entry from
+    the session goes to that project: unlike other memory files, the model is
+    not offered `global` or another project. A session whose `cwd` belongs to
+    no project, such as a removed worktree or a directory outside any
+    repository, is listed by directory and not imported. It is never sent to
+    `global`.
   - While Codex dual-writes, a session has a copy in each store, under
     another file name and with other text. The import is recorded under the
     `thread_id`, not the path: the copy with the latest `updated_at` is

@@ -180,7 +180,8 @@ kb extract --map-root ~/shared-memory=aiproxy         # recorded on this machine
 Codex's memory is read one session at a time, from Codex's summary of each
 session in `memories/rollout_summaries/` and `memories_v2/rollout_summaries/`
 under `CODEX_HOME` (default `~/.codex`). A session goes to the project of the
-directory it ran in, like `kb extract --scan codex` sessions. One that ran
+directory it ran in, like `kb extract --scan codex` sessions, and everything it
+gives stays in that project. One that ran
 outside any project (a removed worktree, a plain directory) is listed and not
 imported; it never becomes global knowledge. A session summarised in both
 stores is read once, and a new copy of a session already imported is not sent

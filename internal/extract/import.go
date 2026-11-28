@@ -59,6 +59,10 @@ type FileSource struct {
 	Date time.Time
 	// Session is the session the source says it came from (lineage).
 	Session string
+	// Owned: Project is where the source itself belongs (the repository a
+	// session ran in), not a default. Every entry goes there, and the model
+	// is not offered another project.
+	Owned bool
 }
 
 // key names where a source's import is recorded.
@@ -257,7 +261,7 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 	var reliesOn []string // entries that already say what this file says
 	for _, c := range claims {
 		project := src.Project
-		if s.Hub {
+		if s.Hub && !src.Owned {
 			if p := strings.TrimSpace(c.Project); p == kb.GlobalProject {
 				project = p
 			} else if _, ok := known[p]; ok && p != "" {
@@ -457,7 +461,7 @@ func importPrompt(s *kb.Store, src FileSource, content string, moved []*kb.Node)
 	var b strings.Builder
 	agent := src.Agent.Producer
 	projectField := ""
-	if s.Hub {
+	if s.Hub && !src.Owned {
 		var ids []string
 		for id := range s.ProjectFiles() {
 			ids = append(ids, id)

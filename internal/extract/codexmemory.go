@@ -30,8 +30,9 @@ import (
 //     whose content was imported already, then v2, then the first path. A
 //     session whose chosen copy was imported already is not read again.
 //   - A unit belongs to the project of the directory it ran in (its cwd),
-//     found the way session scans find it. A unit whose cwd belongs to no
-//     project is reported and not imported: it is never taken as global.
+//     found the way session scans find it, and everything it gives goes
+//     there. A unit whose cwd belongs to no project is reported and not
+//     imported: it is never taken as global.
 //   - The top-level files of v1 (MEMORY.md, raw_memories.md,
 //     memory_summary.md) are aggregates Codex derives from the same
 //     sessions. While there are per-session summaries they are not read,
@@ -228,40 +229,42 @@ func ImportCodexMemory(s *kb.Store, o ImportOptions) []string {
 	r.sessions = len(bySession)
 	type unit struct {
 		codexSummary
-		project string
+		store *kb.Store // the store routed to the session's repository
 	}
 	var units []unit
 	repo := s.GitTop()
 	if repo == "" {
 		repo = s.CodeRoot
 	}
-	owners := map[string]*string{} // cwd -> project, nil when it has none
+	// A session is imported through a store attached to the repository it
+	// ran in, as a session scan does: a project created by the import then
+	// records that repository.
+	routes := map[string]*kb.Store{} // cwd -> its store, nil when it has no project
 	for _, thread := range sortedStrings(bySession) {
 		copies := bySession[thread]
 		r.copies += len(copies) - 1
 		pick := pickCopy(copies, loadState(s, codexSessionKey(thread)).Hash)
-		owner, seen := owners[pick.CWD]
+		route, seen := routes[pick.CWD]
 		if !seen {
 			switch {
 			case s.Hub:
-				if p := s.ForDir(pick.CWD).Project; p != "" {
-					owner = &p
+				if t := s.ForDir(pick.CWD); t.Project != "" {
+					route = t
 				}
 			case repo != "" && within(repo, pick.CWD):
-				p := ""
-				owner = &p
+				route = s
 			}
-			owners[pick.CWD] = owner
+			routes[pick.CWD] = route
 		}
 		switch {
-		case owner == nil && s.Hub:
+		case route == nil && s.Hub:
 			r.unowned[pick.CWD]++
-		case owner == nil:
+		case route == nil:
 			r.outside++
-		case len(o.Projects) > 0 && !o.wants(projectOr(s, *owner)):
+		case len(o.Projects) > 0 && !o.wants(projectOr(s, route.Project)):
 			r.unselected++
 		default:
-			units = append(units, unit{pick, *owner})
+			units = append(units, unit{pick, route})
 		}
 	}
 	// In file-name order, which is Codex's start-time order.
@@ -284,10 +287,16 @@ func ImportCodexMemory(s *kb.Store, o ImportOptions) []string {
 			break
 		}
 		label := displayPath(u.Path)
+		project := ""
 		if s.Hub {
-			label = u.project + " " + label
+			project = u.store.Project
+			label = project + " " + label
+			// Several stores write to the hub in one run: the prompt's
+			// list of existing entries includes what the others added.
+			u.store.Refresh()
 		}
-		res, err := ImportFile(s, FileSource{Path: u.Path, Kind: KindMemory, Agent: codexAgent, Project: u.project,
+		// Every entry from a session goes to the project it ran in.
+		res, err := ImportFile(u.store, FileSource{Path: u.Path, Kind: KindMemory, Agent: codexAgent, Project: project, Owned: true,
 			StateKey: codexSessionKey(u.Thread), Date: u.Updated, Session: u.Thread}, whole)
 		if err != nil {
 			fails++

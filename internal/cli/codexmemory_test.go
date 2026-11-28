@@ -26,7 +26,8 @@ func writeCodexSummary(t *testing.T, home, store, name, thread, updated, cwd, br
 }
 
 // recordingModel is a model stand-in that keeps each prompt and answers
-// with one claim: the prompt's first "LESSON: " line.
+// with one claim: the prompt's first "LESSON: " line, which it asks to put
+// in global.
 func recordingModel(t *testing.T, dir string) (cmd string, prompts func() []string) {
 	t.Helper()
 	calls := filepath.Join(dir, "calls")
@@ -37,7 +38,7 @@ N=$(ls '`+calls+`' | wc -l | tr -d ' ')
 F='`+calls+`'/$(printf '%03d' "$N").txt
 cat > "$F"
 T=$(sed -n 's/^LESSON: //p' "$F" | head -1)
-printf '[{"type":"learning","title":"%s","description":"%s"}]' "$T" "$T"
+printf '[{"type":"learning","project":"global","title":"%s","description":"%s"}]' "$T" "$T"
 `), 0o755)
 	return cmd, func() []string {
 		files, _ := filepath.Glob(filepath.Join(calls, "*.txt"))
@@ -111,6 +112,17 @@ func TestCodexMemorySessions(t *testing.T) {
 	if !strings.Contains(all, "cwd: "+filepath.Join(kubedl, "pkg")) {
 		t.Errorf("the summary was not sent whole:\n%s", all)
 	}
+	// The third session's prompt lists what the first two added, though a
+	// store routed to another repository added one of them.
+	for _, title := range []string{"- Payment webhooks retry for three days before giving up", "- Volcano rejects podgroups without minMember"} {
+		if !strings.Contains(sent[2], title) {
+			t.Errorf("the third prompt does not list %q:\n%s", title, sent[2])
+		}
+	}
+	// A session's project is not the model's to choose.
+	if strings.Contains(all, `"project": "<one of`) {
+		t.Errorf("the prompt offers other projects:\n%s", sent[0])
+	}
 	if strings.Contains(out, dualV1) {
 		t.Errorf("the v1 copy of a dual-written session was read:\n%s", out)
 	}
@@ -128,10 +140,18 @@ func TestCodexMemorySessions(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, ".kb", "projects", "kubedl", "learnings", "volcano-rejects-podgroups-without-minmember.md")); err != nil {
 		t.Errorf("the v2-only session's entry: %v", err)
 	}
+	// The model asked for global every time.
 	g, _ := filepath.Glob(filepath.Join(home, ".kb", "global", "*", "*.md"))
 	for _, f := range g {
 		if filepath.Base(f) != "index.md" {
 			t.Errorf("a codex session reached global: %s", f)
+		}
+	}
+	// The scan ran outside both repositories, and the projects it created
+	// record the repository their sessions ran in.
+	for _, name := range []string{"aiproxy", "kubedl"} {
+		if pf, _ := os.ReadFile(filepath.Join(home, ".kb", "projects", name, "project.yaml")); !strings.Contains(string(pf), "github.com/atlascloudteam/"+name) {
+			t.Errorf("projects/%s/project.yaml does not record its repository:\n%s", name, pf)
 		}
 	}
 
