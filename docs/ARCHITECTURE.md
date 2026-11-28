@@ -154,7 +154,7 @@ unauthenticated write path.
 - **Claude Code:**
   - `SessionStart` prints at most a few lines (reviews waiting, disputes, stale entries) and pulls the hub.
   - `PreCompact`/`SessionEnd` run `kb extract` detached, then sync.
-  - Per-transcript offsets, a per-project record of the turns already read (§2.20) and a recursion guard make it safe.
+  - Per-transcript offsets, a per-project record of the turns the model has seen (§2.20) and a recursion guard make it safe.
 - **Codex:** no hooks, so `kb extract --scan codex` reads `~/.codex/sessions` and routes each session to the project of its `cwd`.
 - **Hermes:** the skill, `kb add -p <project>`, and `kb sync` on cron.
 
@@ -774,7 +774,7 @@ transcript, and the same range must not reach the model twice.
   itself: the transcript covers its range instead. Stage 3B's general
   coverage model is not built; what is recorded is the relations this
   needs (a summary standing for a transcript range, and the turns in that
-  range counting as read, §2.20). None of this was tested against a live
+  range counting as seen, §2.20). None of this was tested against a live
   compaction.
 
 ### 2.19 Core rules and the cap order *(issue #11 item 3)*
@@ -843,39 +843,57 @@ crowding new ones out of the condensed prompt, and entries naming the wrong
 session.
 
 - **Read once per turn, not per file.** A copied line keeps its `uuid`.
-  Each project keeps a record of the turns already read
-  (`.kb/extract/turns/<project>.json`, gitignored). A turn counts as read
-  when a transcript's read position moves past it: the rule the position
-  already applies within one file, so a turn condensed out of a prompt, or
-  too short at session end, counts as read in its copies as well. Reading a
-  transcript leaves out the turns already read before condensing. The path
-  and offset still track progress within one file.
-- **Entries name the session the new turns belong to.** A branch's copied
-  lines keep the session they came from, so the session of a transcript is
-  the one on its latest line (in local data it matched the file name in all
-  59 branched transcripts checked). Copied turns already read are not sent,
-  so they are never attributed to the branch. If a branch is read before
-  the session it came from, the shared turns go with the branch, once.
+  Each project keeps a record of the turns the model has seen
+  (`.kb/extract/turns/<project>.json`, gitignored). A turn counts as seen
+  only when it was in a prompt the model answered (whole, or shortened in
+  the middle). A turn the read position moved past without sending it
+  (shortened out of a long prompt, or in a session too short to extract at
+  its end) is not recorded, so a copy of it in another transcript is still
+  read. Reading a transcript leaves out the turns already seen before
+  condensing. The path and offset still track progress within one file.
+- **Entries name the session each turn belongs to.** A branch's copied
+  lines keep the session they came from. The turns of each session in the
+  new part of a transcript go to the model in a prompt of their own, and
+  its entries name that session, so the order files are read in does not
+  change provenance. When the session a branch came from was read first,
+  as usual, its turns are left out and there is one prompt, as before. A
+  transcript's own session is the one on its latest line (in local data it
+  matched the file name in all 59 branched transcripts checked); lines
+  without a session id belong to it.
 - **The same text is not the same turn.** Only the `uuid` counts. Another
   session that says the same things is read in full under its own session.
 - **Compaction summaries.** When a summary is recorded as standing for a
-  transcript range (§2.18), the turns in that range count as read too, as
+  transcript range (§2.18), the turns in that range count as seen too, as
   `compaction-summary` in the record, so a branch's copy of them is not sent
   next to the summary. A branch's own summary is still taken whole, even
   where it restates turns read elsewhere.
-- **Per project, bounded, local.** A turn read for one project is not read
-  for another. The record keeps the latest 50,000 turns of a project and
-  drops the oldest run's first; a copy of a dropped turn is read again, as
+- **Runs at the same time.** Before it calls the model, a run reserves the
+  turns it is about to send, in the same record and under its lock; a run
+  reading a copy of them meanwhile leaves them out (a session and its
+  branch read by two processes send the shared turns once). A run gives
+  its reservation back when its model fails, and the turns are read again
+  from its own file, whose position did not move. A reservation lapses
+  when its process is gone (on the same machine) or after the extractor's
+  timeout for each part plus ten minutes.
+- **Per project, bounded, local.** A turn seen for one project is not seen
+  for another; the record's file name is the project id's slug and a hash
+  of the exact id, so ids with the same slug (`api_v2`, `api-v2`) keep
+  apart. The record keeps the latest 50,000 turns of a project and drops
+  the oldest run's first; a copy of a dropped turn is read again, as
   before. It is changed under its own lock from what is on disk, inside the
-  source's lock, and replaced atomically. Two runs reading copies of the
-  same turn at the same moment can both send it. A record that cannot be
-  written is reported and the run goes on.
+  source's lock, and replaced atomically. A record that cannot be written
+  is reported and the run goes on. A new part of a transcript too short to
+  extract even before anything is left out (a rescan of unchanged files)
+  does not read the record.
 - **Not covered.** Lines without a `uuid` (other formats; Claude Code calls
-  its JSONL format internal) keep the offset behaviour. Codex needs nothing:
-  a Codex fork points at its parent rollout instead of copying it. Turns
-  read before the record existed are read once more in their copies. The
-  fixtures follow the documented behaviour and the local transcripts above;
-  nothing was tested against a live `/branch` or `/cd`.
+  its JSONL format internal) keep the offset behaviour. That includes
+  Codex: a fork whose rollout carries `history_base` points at its parent
+  instead of copying it, but forks without it (seen with Codex
+  0.171.0-alpha) can copy the parent's history, and their turns are read
+  again, since Codex lines have no per-message id. Turns read before the
+  record existed are read once more in their copies. The fixtures follow
+  the documented behaviour and the local transcripts above; nothing was
+  tested against a live `/branch` or `/cd`.
 
 ## 3. Doc C (ChatGPT plan) review
 

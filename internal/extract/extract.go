@@ -36,6 +36,9 @@ type Message struct {
 	// UUID is the line's own id where the format has one (Claude Code). A
 	// copy of the turn in another transcript keeps it.
 	UUID string
+	// Session is the session id on the line (Claude Code). A turn a
+	// branched session copied keeps the id of the session it came from.
+	Session string
 }
 
 // Transcript is the parsed new portion of a session log.
@@ -48,6 +51,7 @@ type Transcript struct {
 	SessionID string
 	NewOffset int64
 	Taken     int // turns left out because they were already taken
+	Sending   int // turns left out because another run is sending them
 }
 
 var reminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
@@ -104,6 +108,7 @@ func parseJSONL(path string, offset, limit int64) (*Transcript, error) {
 		}
 		if m, ok := message(obj); ok {
 			m.UUID, _ = obj["uuid"].(string)
+			m.Session, _ = obj["sessionId"].(string)
 			t.Messages = append(t.Messages, m)
 		}
 	}
@@ -221,6 +226,13 @@ func message(obj map[string]any) (Message, bool) {
 // Condense renders messages as a compact transcript, keeping the most recent
 // content within maxChars.
 func Condense(msgs []Message, perMsg, maxChars int) string {
+	text, _ := condense(msgs, perMsg, maxChars)
+	return text
+}
+
+// condense is Condense, also saying from which message on the text holds
+// them (each in full, or shortened in the middle).
+func condense(msgs []Message, perMsg, maxChars int) (string, int) {
 	var blocks []string
 	for _, m := range msgs {
 		text := m.Text
@@ -235,7 +247,7 @@ func Condense(msgs []Message, perMsg, maxChars int) string {
 		start--
 		total += len(blocks[start]) + 2
 	}
-	return strings.Join(blocks[start:], "\n\n")
+	return strings.Join(blocks[start:], "\n\n"), start
 }
 
 // Claim is one proposal returned by the model.
@@ -416,15 +428,11 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 	defer unlock()
 	st := loadState(s, abs)
 	var tr *Transcript
-	var turns []string // the turns this run takes, by uuid
 	if strings.HasSuffix(abs, ".jsonl") {
 		tr, err = ParseJSONL(abs, st.Offset)
 		if err != nil {
 			return nil, err
 		}
-		// Turns already taken (copied here by a branched or moved session)
-		// are left out before condensing, so they reach the model once.
-		turns = dropTaken(tr, takenTurns(s))
 	} else {
 		data, err := os.ReadFile(abs)
 		if err != nil {
@@ -438,29 +446,177 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 	if o.SessionID == "" {
 		o.SessionID = tr.SessionID
 	}
-	var condensed string
-	if o.Whole {
-		for _, m := range tr.Messages {
-			condensed += strings.ToUpper(m.Role) + ": " + m.Text + "\n\n"
-		}
-		condensed = strings.TrimSpace(condensed)
-		if n := len([]rune(condensed)); n > MaxWholeChars {
-			return nil, fmt.Errorf("the text is %d characters, more than the %d one prompt takes, and it is not taken in part", n, MaxWholeChars)
-		}
-	} else {
-		condensed = Condense(tr.Messages, 2500, 60000)
-	}
-	if len(condensed) < s.Cfg.Extract.MinChars && !o.NoMinimum {
-		res.Skipped = fmt.Sprintf("only %d chars of new transcript (min %d)", len(condensed), s.Cfg.Extract.MinChars)
+	short := func(n int) bool { return n < s.Cfg.Extract.MinChars && !o.NoMinimum }
+	skip := func(n int) (*Result, error) {
+		res.Skipped = fmt.Sprintf("only %d chars of new transcript (min %d)", n, s.Cfg.Extract.MinChars)
 		if tr.Taken > 0 {
 			res.Skipped += fmt.Sprintf("; %d turn(s) already read were left out", tr.Taken)
 		}
+		if tr.Sending > 0 {
+			res.Skipped += fmt.Sprintf("; %d turn(s) another run is reading were left out", tr.Sending)
+		}
 		if o.Final && !o.DryRun {
-			noteTurns(s, o.Out, abs, o.SessionID, "transcript", turns)
 			return res, saveState(s, abs, tr.NewOffset)
 		}
 		return res, nil
 	}
+	cmd := o.Command
+	if len(cmd) == 0 {
+		cmd = s.Cfg.Extract.Commands[o.Source]
+	}
+	timeout := time.Duration(s.Cfg.Extract.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+
+	var parts []part
+	var resv *turnReservation
+	if o.Whole {
+		var whole string
+		for _, m := range tr.Messages {
+			whole += strings.ToUpper(m.Role) + ": " + m.Text + "\n\n"
+		}
+		whole = strings.TrimSpace(whole)
+		if n := len([]rune(whole)); n > MaxWholeChars {
+			return nil, fmt.Errorf("the text is %d characters, more than the %d one prompt takes, and it is not taken in part", n, MaxWholeChars)
+		}
+		if short(len(whole)) {
+			return skip(len(whole))
+		}
+		parts = []part{{session: o.SessionID, text: whole}}
+	} else {
+		// Too little new text even before anything is left out: the record
+		// of taken turns is not read (a rescan of unchanged files reads
+		// nothing but the files).
+		if n := len(Condense(tr.Messages, perMsgChars, MaxWholeChars)); short(n) {
+			return skip(n)
+		}
+		n := 0
+		pick := func(state func(string) turnState) []string {
+			// Turns already taken (copied here by a branched or moved
+			// session), or being sent by another run, are left out before
+			// condensing, so they reach the model once.
+			var kept []Message
+			kept, tr.Taken, tr.Sending = dropTurns(tr.Messages, state)
+			parts, n = splitParts(kept, o.SessionID)
+			if short(n) {
+				parts = nil
+			}
+			var uuids []string
+			for _, p := range parts {
+				uuids = append(uuids, p.turns...)
+			}
+			return uuids
+		}
+		switch {
+		case !hasUUIDs(tr.Messages):
+			pick(func(string) turnState { return turnFree })
+		case o.DryRun:
+			peekTurns(s, pick)
+		default:
+			// Reserved until every part could have had its full time.
+			resv, err = reserveTurns(s, abs, time.Duration(sessions(tr.Messages))*timeout+10*time.Minute, pick)
+			warnTurns(o.Out, abs, err)
+		}
+		if len(parts) == 0 {
+			return skip(n)
+		}
+	}
+	if len(cmd) == 0 && !o.DryRun {
+		warnTurns(o.Out, abs, resv.release())
+		return nil, fmt.Errorf("no extractor command for source %q (set extract.commands.%s in kb.yaml)", o.Source, o.Source)
+	}
+
+	// Each session's turns go in a prompt of their own, so that an entry
+	// names the session it came from: a branched session's transcript holds
+	// turns of the session it was copied from.
+	var prompts []string
+	for _, p := range parts {
+		titles, err := transcriptTitles(s)
+		if err != nil {
+			warnTurns(o.Out, abs, resv.release())
+			return res, err
+		}
+		prompt := Prompt(p.text, titles, s.DocHeadings(80), s.Cfg.Extract.MaxClaims, claimTypes(s))
+		if o.DryRun {
+			prompts = append(prompts, prompt)
+			continue
+		}
+		out, err := runModel(cmd, prompt, timeout)
+		var claims []Claim
+		if err == nil {
+			claims, err = ParseClaims(out)
+		}
+		if err != nil {
+			// The parts already answered are recorded; this one and the
+			// rest are not, and the read position stays.
+			warnTurns(o.Out, abs, resv.release())
+			if len(res.Added) > 0 {
+				err = fmt.Errorf("%w (the entries from another session's turns in this transcript were added: %s)", err, strings.Join(res.Added, ", "))
+			}
+			return res, err
+		}
+		po := o
+		po.SessionID = p.session
+		addClaims(s, po, claims, res)
+		warnTurns(o.Out, abs, resv.commit(p.session, "transcript", p.turns))
+	}
+	if o.DryRun {
+		res.Prompt = strings.Join(prompts, "\n\n")
+		return res, nil
+	}
+	return res, saveState(s, abs, tr.NewOffset)
+}
+
+const (
+	perMsgChars    = 2500
+	defaultTimeout = 4 * time.Minute
+)
+
+// part is the new turns of one session, as one prompt holds them.
+type part struct {
+	session string
+	text    string
+	turns   []string // uuids of the turns the text holds
+}
+
+// splitParts condenses the turns of each session apart, in the order the
+// sessions first appear. A line without a session id belongs to own. n is
+// the length of all the text.
+func splitParts(msgs []Message, own string) (parts []part, n int) {
+	var order []string
+	by := map[string][]Message{}
+	for _, m := range msgs {
+		k := m.Session
+		if k == "" {
+			k = own
+		}
+		if _, ok := by[k]; !ok {
+			order = append(order, k)
+		}
+		by[k] = append(by[k], m)
+	}
+	for _, k := range order {
+		ms := by[k]
+		text, from := condense(ms, perMsgChars, MaxWholeChars)
+		if text == "" {
+			continue
+		}
+		p := part{session: k, text: text}
+		for _, m := range ms[from:] {
+			if m.UUID != "" {
+				p.turns = append(p.turns, m.UUID)
+			}
+		}
+		parts = append(parts, p)
+		n += len(text)
+	}
+	return parts, n
+}
+
+// transcriptTitles are the entries the model is told about, so that it does
+// not propose them again.
+func transcriptTitles(s *kb.Store) ([]string, error) {
 	nodes, err := s.Nodes()
 	if err != nil {
 		return nil, err
@@ -475,32 +631,39 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 	if len(titles) > 150 {
 		titles = titles[len(titles)-150:]
 	}
+	return titles, nil
+}
+
+func claimTypes(s *kb.Store) []string {
 	var types []string
 	for _, t := range s.Cfg.TypeNames() {
 		if t != "review" {
 			types = append(types, t)
 		}
 	}
-	prompt := Prompt(condensed, titles, s.DocHeadings(80), s.Cfg.Extract.MaxClaims, types)
-	if o.DryRun {
-		res.Prompt = prompt
-		return res, nil
+	return types
+}
+
+// sessions counts the sessions msgs hold turns of (at least one).
+func sessions(msgs []Message) int {
+	seen := map[string]bool{"": true}
+	for _, m := range msgs {
+		seen[m.Session] = true
 	}
-	cmd := o.Command
-	if len(cmd) == 0 {
-		cmd = s.Cfg.Extract.Commands[o.Source]
+	return len(seen)
+}
+
+func hasUUIDs(msgs []Message) bool {
+	for _, m := range msgs {
+		if m.UUID != "" {
+			return true
+		}
 	}
-	if len(cmd) == 0 {
-		return nil, fmt.Errorf("no extractor command for source %q (set extract.commands.%s in kb.yaml)", o.Source, o.Source)
-	}
-	out, err := runModel(cmd, prompt, time.Duration(s.Cfg.Extract.TimeoutSec)*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	claims, err := ParseClaims(out)
-	if err != nil {
-		return nil, err
-	}
+	return false
+}
+
+// addClaims adds the model's claims, naming o's session as their source.
+func addClaims(s *kb.Store, o Options, claims []Claim, res *Result) {
 	if len(claims) > s.Cfg.Extract.MaxClaims {
 		claims = claims[:s.Cfg.Extract.MaxClaims]
 	}
@@ -544,15 +707,11 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 			res.Added = append(res.Added, r.Node.ID)
 		}
 	}
-	// The turns first: if the read position is then not saved, the next
-	// read of this file finds them taken and does not send them again.
-	noteTurns(s, o.Out, abs, o.SessionID, "transcript", turns)
-	return res, saveState(s, abs, tr.NewOffset)
 }
 
 func runModel(argv []string, prompt string, timeout time.Duration) (string, error) {
 	if timeout <= 0 {
-		timeout = 4 * time.Minute
+		timeout = defaultTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

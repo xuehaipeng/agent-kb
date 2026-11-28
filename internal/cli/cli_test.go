@@ -3725,6 +3725,119 @@ func TestCopiedTurnsReachTheModelOnce(t *testing.T) {
 	}
 }
 
+// A copied turn keeps the session it came from, whichever file is read
+// first, and a turn the model never saw stays to be read from a copy: one
+// shortened out of a long prompt, and one in a session too short to extract.
+func TestCopiedTurnsKeepTheirSession(t *testing.T) {
+	dir := setupRepo(t)
+	must(t, "", "init")
+	here := filepath.Join(t.TempDir(), "projects", "-repo")
+	os.MkdirAll(here, 0o755)
+	line := func(uuid, session, role, text string) string {
+		return `{"type":"` + role + `","uuid":"` + uuid + `","cwd":"` + dir + `","sessionId":"` + session + `","message":{"role":"` + role + `","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
+	}
+	turn := func(mark string) string {
+		return strings.Repeat(mark+" is what this turn established about the deploy pipeline. ", 30)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	os.MkdirAll(calls, 0o755)
+	model := filepath.Join(filepath.Dir(calls), "model.sh")
+	os.WriteFile(model, []byte("#!/bin/sh\nN=$(ls '"+calls+"' | wc -l | tr -d ' ')\ncat > '"+calls+"'/$N.txt\nset -- alpha bravo charlie delta echo foxtrot golf hotel india juliet\nshift $N\nprintf '[{\"type\":\"learning\",\"title\":\"Stub finding %s\",\"description\":\"Recorded in stub call %s.\"}]' \"$1\" \"$1\"\n"), 0o755)
+	prompts := func() []string {
+		var out []string
+		for i := 0; ; i++ {
+			p, err := os.ReadFile(filepath.Join(calls, fmt.Sprint(i)+".txt"))
+			if err != nil {
+				return out
+			}
+			out = append(out, string(p))
+		}
+	}
+	count := func(text string) (n int) {
+		for _, p := range prompts() {
+			n += strings.Count(p, text)
+		}
+		return n
+	}
+	added := regexp.MustCompile(`(?m)^  (\S+) \[unverified\]$`)
+	// extract reads one file as a scan does and returns the entries added,
+	// in the order of the prompts.
+	extract := func(path string) (ids []string, out string) {
+		t.Helper()
+		out = must(t, "claude-code", "extract", "--transcript", path, "--source", "claude", "--final", "--cmd", model)
+		for _, m := range added.FindAllStringSubmatch(out, -1) {
+			ids = append(ids, m[1])
+		}
+		return ids, out
+	}
+	names := func(id, session string) {
+		t.Helper()
+		if show := must(t, "codex", "show", id); !strings.Contains(show, ": claude session "+session+" by ") {
+			t.Errorf("%s should name session %s:\n%s", id, session, show)
+		}
+	}
+
+	// The branch is read before the session it came from.
+	prefix := line("p1", "parent-sess", "user", "why do deploys fail on Mondays?") + line("p2", "parent-sess", "assistant", turn("PREFIXMARK"))
+	parent := filepath.Join(here, "parent-sess.jsonl")
+	os.WriteFile(parent, []byte(prefix), 0o644)
+	fork := filepath.Join(here, "fork-sess.jsonl")
+	os.WriteFile(fork, []byte(prefix+line("f1", "fork-sess", "user", "and the canary?")+line("f2", "fork-sess", "assistant", turn("FORKMARK"))), 0o644)
+	ids, out := extract(fork)
+	ps := prompts()
+	if len(ids) != 2 || len(ps) != 2 || !strings.Contains(ps[0], "PREFIXMARK") || strings.Contains(ps[0], "FORKMARK") || !strings.Contains(ps[1], "FORKMARK") || strings.Contains(ps[1], "PREFIXMARK") {
+		t.Fatalf("the branch's turns and the copied ones go in prompts of their own: %d prompt(s)\n%s", len(ps), out)
+	}
+	names(ids[0], "parent-sess")
+	names(ids[1], "fork-sess")
+	if _, out := extract(parent); len(prompts()) != 2 || !strings.Contains(out, "already read were left out") {
+		t.Fatalf("the session the branch came from sent its turns again:\n%s", out)
+	}
+
+	// A long session: its first turn is shortened out of the prompt.
+	long := line("e0", "long-sess", "user", "EARLYMARK: the cache is warmed by cron at 04:00.")
+	for i := 1; i <= 35; i++ {
+		long += line(fmt.Sprint("e", i), "long-sess", "assistant", turn("FILLER"))
+	}
+	longFile := filepath.Join(here, "long-sess.jsonl")
+	os.WriteFile(longFile, []byte(long), 0o644)
+	extract(longFile)
+	if count("EARLYMARK") != 0 || len(prompts()) != 3 {
+		t.Fatalf("the first turn should not fit the prompt: %d", count("EARLYMARK"))
+	}
+	// A branch of it sends what the model has not seen, under the long
+	// session's name, and nothing it has.
+	longFork := filepath.Join(here, "longfork-sess.jsonl")
+	os.WriteFile(longFork, []byte(long+line("g1", "longfork-sess", "user", turn("LONGFORKMARK"))), 0o644)
+	ids, out = extract(longFork)
+	ps = prompts()
+	if len(ids) != 2 || len(ps) != 5 || !strings.Contains(ps[3], "EARLYMARK") || count("EARLYMARK") != 1 || !strings.Contains(ps[4], "LONGFORKMARK") {
+		t.Fatalf("the turn the model never saw: %d prompt(s), EARLYMARK %d\n%s", len(ps), count("EARLYMARK"), out)
+	}
+	if n := count("FILLER is what"); n != 35*30 {
+		t.Fatalf("turns sent again: FILLER %d, want %d", n, 35*30)
+	}
+	names(ids[0], "long-sess")
+	names(ids[1], "longfork-sess")
+
+	// A session too short to extract: its turns are read from a branch
+	// that adds enough.
+	short := line("s1", "short-sess", "user", "SHORTMARK which port does staging use?") + line("s2", "short-sess", "assistant", "SHORTMARK 8443.")
+	shortFile := filepath.Join(here, "short-sess.jsonl")
+	os.WriteFile(shortFile, []byte(short), 0o644)
+	if _, out := extract(shortFile); len(prompts()) != 5 || !strings.Contains(out, "skipped") {
+		t.Fatalf("a short session is not extracted:\n%s", out)
+	}
+	shortFork := filepath.Join(here, "shortfork-sess.jsonl")
+	os.WriteFile(shortFork, []byte(short+line("h1", "shortfork-sess", "user", turn("SHORTFORKMARK"))), 0o644)
+	ids, out = extract(shortFork)
+	if len(ids) != 2 || len(prompts()) != 7 || count("SHORTMARK") != 2 || !strings.Contains(prompts()[5], "SHORTMARK 8443") {
+		t.Fatalf("the short session's turns: SHORTMARK %d\n%s", count("SHORTMARK"), out)
+	}
+	names(ids[0], "short-sess")
+	names(ids[1], "shortfork-sess")
+}
+
 // The reproduction from issue #11 through the real hook: a project with 45
 // rules of its own and two user-wide rules. The managed rules file delivers
 // the user-wide rules to the main agent, and status counts them as such, not
