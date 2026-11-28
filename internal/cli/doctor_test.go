@@ -1,0 +1,507 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xuehaipeng/agent-kb/internal/extract"
+	"github.com/xuehaipeng/agent-kb/internal/install"
+	"github.com/xuehaipeng/agent-kb/internal/kb"
+)
+
+func doctorJSON(t *testing.T) *doctorReport {
+	t.Helper()
+	out := must(t, "", "doctor", "--json")
+	var r doctorReport
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("doctor --json: %v\n%s", err, out)
+	}
+	if r.Version != 1 { // the --json contract: bump it, and this test, together
+		t.Fatalf("doctor --json version %d", r.Version)
+	}
+	return &r
+}
+
+func (r *doctorReport) agent(t *testing.T, name string) install.AgentHealth {
+	t.Helper()
+	for _, a := range r.Agents {
+		if a.Agent == name {
+			return a
+		}
+	}
+	t.Fatalf("no agent %s in %+v", name, r.Agents)
+	return install.AgentHealth{}
+}
+
+func (r *doctorReport) source(t *testing.T, agent, kind string) extract.SourceHealth {
+	t.Helper()
+	for _, s := range r.Sources {
+		if s.Agent == agent && s.Kind == kind {
+			return s
+		}
+	}
+	t.Fatalf("no %s %s source in %+v", agent, kind, r.Sources)
+	return extract.SourceHealth{}
+}
+
+// problem finds the problem whose message contains every part.
+func (r *doctorReport) problem(parts ...string) *kb.Problem {
+	for i, p := range r.Problems {
+		ok := true
+		for _, s := range parts {
+			ok = ok && strings.Contains(p.Message, s)
+		}
+		if ok {
+			return &r.Problems[i]
+		}
+	}
+	return nil
+}
+
+func (r *doctorReport) dump() string {
+	data, _ := json.MarshalIndent(r, "", "  ")
+	return string(data)
+}
+
+// treeState records every file and directory under roots (size, mtime,
+// mode), to prove a command wrote nothing there.
+func treeState(roots ...string) map[string]string {
+	m := map[string]string{}
+	for _, r := range roots {
+		_ = filepath.WalkDir(r, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info, err := d.Info(); err == nil {
+				m[p] = fmt.Sprintf("%d %d %v", info.Size(), info.ModTime().UnixNano(), info.Mode())
+			}
+			return nil
+		})
+	}
+	return m
+}
+
+func sameTree(t *testing.T, before, after map[string]string) {
+	t.Helper()
+	for p, v := range after {
+		if before[p] != v {
+			t.Errorf("doctor changed %s (%q -> %q)", p, before[p], v)
+		}
+	}
+	for p := range before {
+		if _, ok := after[p]; !ok {
+			t.Errorf("doctor removed %s", p)
+		}
+	}
+}
+
+func removeHook(t *testing.T, settings, event string) {
+	t.Helper()
+	data, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	delete(root["hooks"].(map[string]any), event)
+	data, _ = json.MarshalIndent(root, "", "  ")
+	os.WriteFile(settings, data, 0o644)
+}
+
+func addHook(t *testing.T, settings, event string) {
+	t.Helper()
+	data, _ := os.ReadFile(settings)
+	var root map[string]any
+	json.Unmarshal(data, &root)
+	hooks := root["hooks"].(map[string]any)
+	hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "kb hook claude"}}}}
+	data, _ = json.MarshalIndent(root, "", "  ")
+	os.WriteFile(settings, data, 0o644)
+}
+
+func TestDoctorHub(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	must(t, "claude-code", "add", "fact", "Seed fact", "-d", "so the project exists")
+	must(t, "", "install", "claude")
+	hubDir := kb.RealPath(filepath.Join(home, ".kb"))
+	claude := filepath.Join(home, ".claude")
+	settings := filepath.Join(claude, "settings.json")
+
+	r := doctorJSON(t)
+	if r.Store.Mode != "hub" || r.Store.Project != "aiproxy" || r.Store.ProjectState != "exists" || r.Store.Dir != hubDir {
+		t.Fatalf("store: %+v", r.Store)
+	}
+	// A hub without a remote is local-only: never "synchronized".
+	if r.Sync.Mode != kb.SyncLocalOnly {
+		t.Fatalf("sync: %+v", r.Sync)
+	}
+	if p := r.problem("no git remote", "not synchronized"); p == nil || !strings.Contains(p.Fix, "remote add origin") || !strings.Contains(p.Fix, "kb sync") {
+		t.Fatalf("local-only problem: %+v\n%s", p, r.dump())
+	}
+	cl := r.agent(t, "claude-code")
+	if !cl.Installed || cl.Capture != kb.CaptureFull || strings.Join(cl.Hooks, " ") != "PreCompact SessionEnd SessionStart SubagentStart" {
+		t.Fatalf("claude: %+v", cl)
+	}
+	in := cl.Installations[0]
+	if in.Scope != "user" || !in.Recorded || !in.ForThisStore || in.RecordedCapture != kb.CaptureFull || len(in.MissingHooks)+len(in.UnexpectedHooks) != 0 {
+		t.Fatalf("claude installation: %+v", in)
+	}
+	for _, tp := range in.Templates {
+		if tp.State != install.TemplateCurrent {
+			t.Errorf("template %+v after a fresh install", tp)
+		}
+	}
+	if a := r.agent(t, "codex"); a.Installed {
+		t.Fatalf("codex was not installed: %+v", a)
+	}
+
+	// A hook the install recorded, removed by hand: reported as missing,
+	// with what the sessions lose and the command that puts it back.
+	removeHook(t, settings, "SessionEnd")
+	r = doctorJSON(t)
+	in = r.agent(t, "claude-code").Installations[0]
+	if strings.Join(in.MissingHooks, ",") != "SessionEnd" || in.Capture != "partial" || r.agent(t, "claude-code").Capture != "partial" {
+		t.Fatalf("missing hook: %+v", in)
+	}
+	p := r.problem("SessionEnd recorded by 'kb install' but missing", "not captured when they end")
+	if p == nil || p.Fix != "kb install claude --global (keeps the recorded choices)" {
+		t.Fatalf("missing-hook problem: %+v\n%s", p, r.dump())
+	}
+	must(t, "", "install", "claude", "--global")
+	if r = doctorJSON(t); len(r.agent(t, "claude-code").Installations[0].MissingHooks) != 0 {
+		t.Fatalf("the fix did not restore the hook: %+v", r.agent(t, "claude-code"))
+	}
+
+	// Template drift: the installed skill differs from the embedded one.
+	skill := filepath.Join(claude, "skills", "kb", "SKILL.md")
+	os.WriteFile(skill, []byte("edited by hand\n"), 0o644)
+	r = doctorJSON(t)
+	drifted := false
+	for _, tp := range r.agent(t, "claude-code").Installations[0].Templates {
+		drifted = drifted || (tp.Kind == "skill" && tp.State == install.TemplateDrifted)
+	}
+	if p := r.problem("skill", "differs from what this kb writes"); !drifted || p == nil || !strings.HasPrefix(p.Fix, "kb install claude --global") {
+		t.Fatalf("skill drift: %+v\n%s", p, r.dump())
+	}
+	must(t, "", "install", "claude")
+	if doctorJSON(t).problem("skill", "differs") != nil {
+		t.Fatal("drift still reported after the fix")
+	}
+
+	// A session transcript of this project. With full capture its hooks
+	// will read it; a recent one is not a problem yet.
+	pdir := filepath.Join(claude, "projects", "-x-aiproxy")
+	os.MkdirAll(pdir, 0o755)
+	transcript := filepath.Join(pdir, "s1.jsonl")
+	os.WriteFile(transcript, []byte(`{"type":"user","cwd":"`+repo+`","sessionId":"s1","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	r = doctorJSON(t)
+	tr := r.source(t, "claude-code", "transcripts")
+	if tr.Status != extract.StatusNeverScanned || tr.Capture != extract.CaptureHook || tr.Files != 1 || tr.NeverImported != 1 || r.problem("never read") != nil {
+		t.Fatalf("recent transcript with hooks: %+v\n%s", tr, r.dump())
+	}
+	// Ended two days ago and never read, with no background run ever
+	// logged: the hooks are not running.
+	old := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(transcript, old, old)
+	r = doctorJSON(t)
+	if p := r.problem("hooks are installed, but 1 transcript(s) never read", "no background extraction was ever logged"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan claude --days ") {
+		t.Fatalf("idle transcript: %+v\n%s", p, r.dump())
+	}
+
+	// Manual capture: the capture hooks go, and the transcripts are a
+	// disabled source, not an up-to-date one.
+	must(t, "", "install", "claude", "--capture", "manual")
+	r = doctorJSON(t)
+	cl = r.agent(t, "claude-code")
+	if cl.Capture != kb.CaptureManual || cl.Installations[0].RecordedCapture != kb.CaptureManual || strings.Join(cl.Hooks, " ") != "SessionStart SubagentStart" {
+		t.Fatalf("manual: %+v", cl)
+	}
+	tr = r.source(t, "claude-code", "transcripts")
+	if tr.Status != extract.StatusDisabled || tr.Capture != extract.CaptureDisabled {
+		t.Fatalf("manual transcripts: %+v", tr)
+	}
+	if p := r.problem("sessions are not captured", "capture is manual"); p == nil || !strings.HasPrefix(p.Fix, "kb install claude --capture full") {
+		t.Fatalf("manual problem: %+v\n%s", p, r.dump())
+	}
+	// A capture hook added back by hand while manual is recorded: sessions
+	// are captured after all, and doctor says so.
+	addHook(t, settings, "SessionEnd")
+	r = doctorJSON(t)
+	if in := r.agent(t, "claude-code").Installations[0]; strings.Join(in.UnexpectedHooks, ",") != "SessionEnd" {
+		t.Fatalf("unexpected hook: %+v", in)
+	}
+	if p := r.problem("capture is recorded as manual, but these hooks capture sessions"); p == nil || !strings.Contains(p.Fix, "--capture manual") {
+		t.Fatalf("unexpected-hook problem: %+v\n%s", p, r.dump())
+	}
+	must(t, "", "install", "claude", "--capture", "manual")
+
+	// A source never scanned: Codex memory has no hook, only a scan.
+	mem := filepath.Join(home, ".codex", "memories")
+	os.MkdirAll(mem, 0o755)
+	os.WriteFile(filepath.Join(mem, "notes.md"), []byte("- The staging cluster rejects images without a digest pin.\n"), 0o644)
+	r = doctorJSON(t)
+	cm := r.source(t, "codex", "memory")
+	if cm.Status != extract.StatusNeverScanned || cm.Capture != extract.CaptureScheduled || cm.Files != 1 || cm.NeverImported != 1 || cm.Project != kb.GlobalProject {
+		t.Fatalf("codex memory: %+v", cm)
+	}
+	if p := r.problem("never scanned: 1 file(s) never read"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan codex-memory") {
+		t.Fatalf("never-scanned problem: %+v\n%s", p, r.dump())
+	}
+	if ct := r.source(t, "codex", "transcripts"); ct.Status != extract.StatusAbsent {
+		t.Fatalf("codex transcripts: %+v", ct)
+	}
+	cmd, _ := fakeModel(t, base, "m", "[]")
+	must(t, "", "extract", "--scan", "codex-memory", "--cmd", cmd)
+	r = doctorJSON(t)
+	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusUpToDate || cm.Imported != 1 || cm.LastImport == "" {
+		t.Fatalf("codex memory after the scan: %+v", cm)
+	}
+	// Files under the same roots that no adapter reads are unsupported,
+	// not "up to date".
+	os.MkdirAll(filepath.Join(mem, "rollout_summaries"), 0o755)
+	os.WriteFile(filepath.Join(mem, "rollout_summaries", "a.md"), []byte("thread_id: x\n"), 0o644)
+	r = doctorJSON(t)
+	if cm = r.source(t, "codex", "memory"); cm.Status != extract.StatusUnsupported || cm.Unsupported != 1 {
+		t.Fatalf("unsupported codex memory: %+v", cm)
+	}
+
+	// A memory directory two projects wrote to: unresolved, with the
+	// mapping command.
+	kubedl := mkRemoteRepo(t, base, "kubedl")
+	shared := filepath.Join(claude, "projects", "work")
+	os.MkdirAll(filepath.Join(shared, "memory"), 0o755)
+	for i, cwd := range []string{repo, kubedl} {
+		os.WriteFile(filepath.Join(shared, fmt.Sprintf("t%d.jsonl", i)), []byte(`{"type":"user","cwd":"`+cwd+`","sessionId":"w","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	}
+	os.WriteFile(filepath.Join(shared, "memory", "project_x.md"), []byte("---\nname: x\ndescription: Shared note\ntype: project\n---\n\nA note.\n"), 0o644)
+	r = doctorJSON(t)
+	var unresolved *extract.SourceHealth
+	for i, s := range r.Sources {
+		if s.Adapter == extract.AdapterClaudeMemory && strings.HasSuffix(s.Location, filepath.Join("work", "memory")) {
+			unresolved = &r.Sources[i]
+		}
+	}
+	if unresolved == nil || unresolved.Status != extract.StatusUnresolved || unresolved.Files != 1 {
+		t.Fatalf("unresolved memory: %+v\n%s", unresolved, r.dump())
+	}
+	if p := r.problem("1 file(s) not imported", "several projects"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --map-root ") {
+		t.Fatalf("unresolved problem: %+v", p)
+	}
+
+	// A failed background run is "failed", not "never scanned".
+	os.WriteFile(filepath.Join(hubDir, ".kb", "extract.log"), []byte("--- SessionEnd extract s1.jsonl session=s1\nkb: extractor claude: exec: \"claude\": executable file not found in $PATH\nkb: sync after extract: pull failed\n"), 0o644)
+	must(t, "", "install", "claude", "--capture", "full")
+	r = doctorJSON(t)
+	if tr = r.source(t, "claude-code", "transcripts"); tr.Status != extract.StatusFailed || !strings.Contains(tr.Detail, "executable file not found") {
+		t.Fatalf("failed extraction: %+v", tr)
+	}
+	if p := r.problem("the last background sync failed: pull failed"); p == nil || p.Fix != "kb sync" {
+		t.Fatalf("failed sync: %+v\n%s", p, r.dump())
+	}
+
+	// Strictly read-only, also from a repository the hub has never seen
+	// (opening the hub there would normally register the checkout).
+	fresh := mkRemoteRepo(t, base, "fresh")
+	os.Chdir(fresh)
+	before := treeState(hubDir, claude, filepath.Join(home, ".codex"), fresh)
+	out := must(t, "", "doctor")
+	doctorJSON(t)
+	sameTree(t, before, treeState(hubDir, claude, filepath.Join(home, ".codex"), fresh))
+	for _, want := range []string{"store: hub ", "project fresh", "new: the first write creates it", "sync: local only", "problems (", "    fix: "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("text output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "\n  - ") != strings.Count(out, "\n    fix: ") {
+		t.Errorf("a problem without a fix:\n%s", out)
+	}
+}
+
+func TestDoctorRepoMode(t *testing.T) {
+	dir := setupRepo(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	must(t, "", "init", "--install", "claude,codex")
+	top := kb.RealPath(dir)
+
+	r := doctorJSON(t)
+	if r.Store.Mode != "repo" || r.Store.Project != "" || r.Store.ProjectState != "" {
+		t.Fatalf("store: %+v", r.Store)
+	}
+	if r.Sync.Mode != kb.SyncLocalOnly || r.problem("no git remote") == nil {
+		t.Fatalf("sync: %+v", r.Sync)
+	}
+	cl := r.agent(t, "claude-code")
+	if len(cl.Installations) != 1 || cl.Installations[0].Scope != top || !cl.Installations[0].Recorded || cl.Capture != kb.CaptureFull {
+		t.Fatalf("claude: %+v", cl)
+	}
+	cx := r.agent(t, "codex")
+	if len(cx.Installations) != 1 || cx.Installations[0].Scope != top || !cx.Installations[0].ForThisStore || cx.Capture != kb.CaptureManual {
+		t.Fatalf("codex: %+v", cx)
+	}
+	for _, a := range []install.AgentHealth{cl, cx} {
+		for _, tp := range a.Installations[0].Templates {
+			if tp.State != install.TemplateCurrent {
+				t.Errorf("%s template %+v after a fresh install", a.Agent, tp)
+			}
+		}
+	}
+
+	// The repository's AGENTS.md block edited by hand: drift, fixed by
+	// re-installing in the repository.
+	agents := filepath.Join(dir, "AGENTS.md")
+	data, _ := os.ReadFile(agents)
+	os.WriteFile(agents, []byte(strings.Replace(string(data), "## Shared knowledge (kb)", "## Shared knowledge (edited)", 1)), 0o644)
+	r = doctorJSON(t)
+	p := r.problem("instructions", "AGENTS.md differs from what this kb writes")
+	if p == nil || p.Fix != "cd "+top+" && kb install codex --repo (rewrites it)" {
+		t.Fatalf("instructions drift: %+v\n%s", p, r.dump())
+	}
+	must(t, "", "install", "codex")
+	if doctorJSON(t).problem("AGENTS.md differs") != nil {
+		t.Fatal("drift still reported after the fix")
+	}
+
+	// A user-wide Codex block another knowledge base (a hub) wrote is
+	// listed, not judged: its fix would have to run against the hub.
+	os.MkdirAll(filepath.Join(home, ".codex"), 0o755)
+	os.WriteFile(filepath.Join(home, ".codex", "AGENTS.md"), []byte("<!-- kb:begin (managed by 'kb install'; re-run it to update, edits here are overwritten) -->\npointer\n<!-- kb:source /some/hub -->\n<!-- kb:end -->\n"), 0o644)
+	r = doctorJSON(t)
+	cx = r.agent(t, "codex")
+	if len(cx.Installations) != 2 || cx.Installations[0].Scope != "user" || cx.Installations[0].ForThisStore {
+		t.Fatalf("hub's codex block: %+v", cx)
+	}
+	for _, p := range r.Problems {
+		if strings.Contains(p.Subject, "codex (user-wide)") {
+			t.Fatalf("judged another store's installation: %+v", p)
+		}
+	}
+
+	// Transcripts: only sessions that ran in this repository count.
+	pdir := filepath.Join(home, ".claude", "projects", "-x-repo")
+	os.MkdirAll(pdir, 0o755)
+	os.WriteFile(filepath.Join(pdir, "in.jsonl"), []byte(`{"type":"user","cwd":"`+filepath.Join(dir, "src")+`","sessionId":"a","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	os.WriteFile(filepath.Join(pdir, "out.jsonl"), []byte(`{"type":"user","cwd":"/elsewhere","sessionId":"b","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	// Another repository's memory directory is none of this bundle's business.
+	other := filepath.Join(home, ".claude", "projects", "-x-other")
+	os.MkdirAll(filepath.Join(other, "memory"), 0o755)
+	os.WriteFile(filepath.Join(other, "o.jsonl"), []byte(`{"type":"user","cwd":"/elsewhere","sessionId":"c","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+	os.WriteFile(filepath.Join(other, "memory", "project_o.md"), []byte("---\nname: o\ndescription: Other repo note\ntype: project\n---\n\nNot ours.\n"), 0o644)
+	r = doctorJSON(t)
+	tr := r.source(t, "claude-code", "transcripts")
+	if tr.Files != 1 || tr.OutOfScope != 2 || tr.NeverImported != 1 {
+		t.Fatalf("repo transcripts: %+v", tr)
+	}
+	if r.SourcesElsewhere != 1 {
+		t.Fatalf("other repository's memory: elsewhere=%d\n%s", r.SourcesElsewhere, r.dump())
+	}
+	for _, s := range r.Sources {
+		if strings.Contains(s.Location, "-x-other") {
+			t.Fatalf("listed another repository's memory: %+v", s)
+		}
+	}
+	// Reading a transcript records it; doctor then sees it as read.
+	cmd, _ := fakeModel(t, t.TempDir(), "m", "[]")
+	must(t, "claude-code", "extract", "--transcript", filepath.Join(pdir, "in.jsonl"), "--final", "--cmd", cmd)
+	if tr = doctorJSON(t).source(t, "claude-code", "transcripts"); tr.Imported != 1 || tr.NeverImported != 0 || tr.Status != extract.StatusUpToDate {
+		t.Fatalf("after extraction: %+v", tr)
+	}
+
+	before := treeState(dir, home)
+	must(t, "", "doctor")
+	doctorJSON(t)
+	sameTree(t, before, treeState(dir, home))
+}
+
+func TestDoctorSyncStates(t *testing.T) {
+	_, home := hubEnv(t)
+	must(t, "", "hub", "init")
+	hub := filepath.Join(home, ".kb")
+
+	// A remote, but the branch tracks none of it: not synced yet.
+	remote := filepath.Join(t.TempDir(), "hub.git")
+	git(t, hub, "init", "-q", "--bare", "-b", "main", remote)
+	git(t, hub, "remote", "add", "origin", remote)
+	r := doctorJSON(t)
+	if r.Sync.Mode != kb.SyncNoUpstream || r.Sync.Remote != "origin" {
+		t.Fatalf("no upstream: %+v", r.Sync)
+	}
+	if p := r.problem("tracks no remote branch"); p == nil || !strings.HasPrefix(p.Fix, "kb sync") {
+		t.Fatalf("no-upstream problem: %+v", p)
+	}
+
+	// Tracking: ahead and behind come from local refs, as of the last
+	// fetch. doctor itself never fetches.
+	must(t, "", "sync")
+	r = doctorJSON(t)
+	if r.Sync.Mode != kb.SyncGit || r.Sync.Upstream != "origin/main" || r.Sync.Ahead != 0 || r.Sync.Behind != 0 || r.problem("not merged") != nil || r.problem("not pushed") != nil {
+		t.Fatalf("synced: %+v", r.Sync)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, hub, "clone", "-q", remote, other)
+	os.WriteFile(filepath.Join(other, "global", "facts", "x.md"), []byte("---\ntitle: x\n---\n"), 0o644)
+	git(t, other, "add", "-A")
+	git(t, other, "commit", "-qm", "remote change")
+	git(t, other, "push", "-q")
+	if r = doctorJSON(t); r.Sync.Behind != 0 {
+		t.Fatalf("doctor fetched: %+v", r.Sync)
+	}
+	git(t, hub, "fetch", "-q")
+	os.WriteFile(filepath.Join(hub, "global", "facts", "y.md"), []byte("---\ntitle: y\n---\n"), 0o644)
+	git(t, hub, "add", "-A")
+	git(t, hub, "commit", "-qm", "local change")
+	os.WriteFile(filepath.Join(hub, "global", "facts", "z.md"), []byte("---\ntitle: z\n---\n"), 0o644)
+	r = doctorJSON(t)
+	if r.Sync.Behind != 1 || r.Sync.Ahead != 1 || r.Sync.Uncommitted != 1 || r.Sync.LastFetch == "" {
+		t.Fatalf("ahead/behind: %+v", r.Sync)
+	}
+	for _, want := range []string{"1 commit(s) in origin/main are not merged here (as of the last fetch", "1 local commit(s) are not pushed", "1 knowledge file(s) are not committed"} {
+		if p := r.problem(want); p == nil || !strings.HasPrefix(p.Fix, "kb sync") {
+			t.Errorf("problem %q: %+v\n%s", want, p, r.dump())
+		}
+	}
+
+	// A copy without git history: a snapshot nothing updates.
+	os.RemoveAll(filepath.Join(hub, ".git"))
+	r = doctorJSON(t)
+	if r.Sync.Mode != kb.SyncSnapshot || r.problem("not in a git repository") == nil {
+		t.Fatalf("snapshot: %+v\n%s", r.Sync, r.dump())
+	}
+}
+
+func TestDoctorKbOnPath(t *testing.T) {
+	_, _ = hubEnv(t)
+	must(t, "", "hub", "init")
+	must(t, "", "install", "claude")
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "kb"), []byte("#!/bin/sh\n"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+filepath.Dir(gitPath))
+	if r := doctorJSON(t); r.Store.Executable != filepath.Join(bin, "kb") || r.problem("'kb' is not on this PATH") != nil {
+		t.Fatalf("kb on PATH: %+v", r.Store)
+	}
+	t.Setenv("PATH", filepath.Dir(gitPath))
+	if _, err := exec.LookPath("kb"); err == nil {
+		t.Skip("a kb is installed next to git")
+	}
+	if r := doctorJSON(t); r.Store.Executable != "" || r.problem("'kb' is not on this PATH") == nil {
+		t.Fatalf("kb missing from PATH: %+v", r.Store)
+	}
+}

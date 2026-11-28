@@ -93,6 +93,9 @@ Set up and maintain:
   kb lint [--staged] [--fix]  deterministic checks; exit 1 on errors
   kb maintain                 index + pointer refresh + lint (cron-safe)
   kb sync [--no-push]         git pull --rebase, reindex, commit knowledge, push (hub or repo bundle)
+  kb doctor [--json]          does capture and sharing work here? store, sync, each agent's hooks, capture mode
+                              and installed files, each memory/transcript source; every problem names its fix.
+                              Read-only: no fetch, no write, no model call. --json is versioned
   kb pointer                  print the always-on pointer text
 
 Capture and integration:
@@ -179,6 +182,8 @@ done:
 		return a.cmdMaintain(rest)
 	case "sync":
 		err = a.cmdSync(rest)
+	case "doctor":
+		err = a.cmdDoctor(rest)
 	case "pointer":
 		err = a.cmdPointer(rest)
 	case "extract":

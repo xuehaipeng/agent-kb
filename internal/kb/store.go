@@ -87,6 +87,10 @@ type Store struct {
 
 	lastTruncated int
 	docCache      map[string]*docCorpus
+
+	// readOnly: opened for a diagnosis. Caches that are normally saved on
+	// the way (the checkout registry) stay in memory.
+	readOnly bool
 }
 
 // Open opens a repo bundle or a hub directory.
@@ -155,16 +159,36 @@ func Discover(explicit string) (*Store, error) {
 	return DiscoverAt(explicit, wd)
 }
 
+// DiscoverReadOnly opens the knowledge base for the current directory
+// without recording anything: a hub normally registers the checkout it is
+// opened in, and a diagnosis must not change what it reports on.
+func DiscoverReadOnly(explicit string) (*Store, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return discoverAt(explicit, wd, true)
+}
+
 // DiscoverAt resolves the knowledge base for cwd:
 //  1. an explicit root (--root or $KB_ROOT): a repo bundle or a hub;
 //  2. a repo bundle (<repo>/knowledge/kb.yaml) above cwd;
 //  3. the hub ($KB_HOME or ~/.kb), with the project of cwd's repo attached.
-func DiscoverAt(explicit, cwd string) (*Store, error) {
+func DiscoverAt(explicit, cwd string) (*Store, error) { return discoverAt(explicit, cwd, false) }
+
+func discoverAt(explicit, cwd string, readOnly bool) (*Store, error) {
+	open := func(dir string) (*Store, error) {
+		s, err := Open(dir)
+		if s != nil {
+			s.readOnly = readOnly
+		}
+		return s, err
+	}
 	if explicit == "" {
 		explicit = os.Getenv("KB_ROOT")
 	}
 	if explicit != "" {
-		s, err := Open(explicit)
+		s, err := open(explicit)
 		if err != nil {
 			return nil, err
 		}
@@ -175,10 +199,10 @@ func DiscoverAt(explicit, cwd string) (*Store, error) {
 	}
 	for d := cwd; ; d = filepath.Dir(d) {
 		if fileExists(filepath.Join(d, DefaultBundleDir, ConfigFile)) {
-			return Open(filepath.Join(d, DefaultBundleDir))
+			return open(filepath.Join(d, DefaultBundleDir))
 		}
 		if fileExists(filepath.Join(d, ConfigFile)) && filepath.Base(d) == DefaultBundleDir {
-			return Open(d)
+			return open(d)
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -186,7 +210,7 @@ func DiscoverAt(explicit, cwd string) (*Store, error) {
 		}
 	}
 	if HubExists() {
-		s, err := Open(HubHome())
+		s, err := open(HubHome())
 		if err != nil {
 			return nil, err
 		}
