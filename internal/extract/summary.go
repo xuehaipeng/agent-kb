@@ -194,6 +194,16 @@ func RunSummary(s *kb.Store, o SummaryOptions) (*Result, error) {
 	if err != nil || o.DryRun {
 		return res, err // nothing moves: the transcript's own extraction covers the range
 	}
+	// The turns in the range are taken as well, as the transcript's own
+	// extraction will take them: a copy of them in a branched session's
+	// transcript is not sent to the model next to the summary.
+	if tr, err := parseJSONL(covers, st.Offset, o.Upto); err == nil {
+		var turns []string
+		for _, m := range tr.Messages {
+			turns = append(turns, m.UUID)
+		}
+		noteTurns(s, outWriter(o.Out), covers, o.Session, "compaction-summary", turns)
+	}
 	st.Covered = append(st.Covered, coveredRange{From: st.Offset, To: o.Upto, By: "compaction-summary", Hash: hash, N: o.N, At: time.Now().UTC().Format(time.RFC3339)})
 	st.Path, st.Offset, st.Updated = covers, o.Upto, time.Now().UTC().Format(time.RFC3339)
 	raw, _ := json.Marshal(st)

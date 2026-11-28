@@ -3556,3 +3556,171 @@ func must2(v string, err error) string {
 	}
 	return v
 }
+
+// Claude Code copies a session's turns into a new transcript when the session
+// is branched (/branch, --fork-session), and moves the file when the session
+// changes directory (/cd). Each turn reaches the model once, whichever file
+// it is read from, across rescans and restarts, and an entry names the
+// session whose new turns it came from.
+func TestCopiedTurnsReachTheModelOnce(t *testing.T) {
+	dir := setupRepo(t)
+	must(t, "", "init")
+	claude := filepath.Join(t.TempDir(), "claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", claude)
+	here, moved := filepath.Join(claude, "projects", "-repo"), filepath.Join(claude, "projects", "-repo-sub")
+	os.MkdirAll(here, 0o755)
+	os.MkdirAll(moved, 0o755)
+	line := func(uuid, parent, session, role, text string) string {
+		return `{"type":"` + role + `","uuid":"` + uuid + `","parentUuid":"` + parent + `","cwd":"` + dir + `","sessionId":"` + session + `","message":{"role":"` + role + `","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
+	}
+	turn := func(mark string) string {
+		return strings.Repeat(mark+" is what this turn established about the deploy pipeline. ", 30)
+	}
+	appendTo := func(path, text string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.WriteString(text)
+		f.Close()
+	}
+	// A model stand-in that keeps each prompt and names its entry after the call.
+	calls := filepath.Join(t.TempDir(), "calls")
+	os.MkdirAll(calls, 0o755)
+	model := filepath.Join(filepath.Dir(calls), "model.sh")
+	os.WriteFile(model, []byte("#!/bin/sh\nN=$(ls '"+calls+"' | wc -l | tr -d ' ')\ncat > '"+calls+"'/$N.txt\nset -- alpha bravo charlie delta echo foxtrot golf hotel india juliet\nshift $N\nprintf '[{\"type\":\"learning\",\"title\":\"Stub finding %s\",\"description\":\"Recorded in stub call %s.\"}]' \"$1\" \"$1\"\n"), 0o755)
+	prompts := func() []string {
+		var out []string
+		for i := 0; ; i++ {
+			p, err := os.ReadFile(filepath.Join(calls, fmt.Sprint(i)+".txt"))
+			if err != nil {
+				return out
+			}
+			out = append(out, string(p))
+		}
+	}
+	added := regexp.MustCompile(`(?m)^  (\S+) \[unverified\]$`)
+	// Extract one file without naming its session, as a scan does, and
+	// return the entry added.
+	extractFile := func(path string) string {
+		t.Helper()
+		out := must(t, "claude-code", "extract", "--transcript", path, "--source", "claude", "--final", "--cmd", model)
+		m := added.FindStringSubmatch(out)
+		if m == nil {
+			t.Fatalf("nothing added from %s:\n%s", path, out)
+		}
+		return m[1]
+	}
+	names := func(id, session string) {
+		t.Helper()
+		if show := must(t, "codex", "show", id); !strings.Contains(show, ": claude session "+session+" by ") {
+			t.Errorf("%s should name session %s:\n%s", id, session, show)
+		}
+	}
+
+	prefix := line("p1", "", "parent-sess", "user", "why do deploys fail on Mondays?") + line("p2", "p1", "parent-sess", "assistant", turn("PREFIXMARK"))
+	parent := filepath.Join(here, "parent-sess.jsonl")
+	os.WriteFile(parent, []byte(prefix), 0o644)
+	fromParent := extractFile(parent)
+
+	// The branch copies the parent's lines as they are (uuid, session id),
+	// then adds its own turn.
+	fork := filepath.Join(here, "fork-sess.jsonl")
+	os.WriteFile(fork, []byte(prefix+line("f1", "p2", "fork-sess", "user", "and the canary?")+line("f2", "f1", "fork-sess", "assistant", turn("FORKMARK"))), 0o644)
+	// The parent's file moves and its session goes on there.
+	movedParent := filepath.Join(moved, "parent-sess.jsonl")
+	if err := os.Rename(parent, movedParent); err != nil {
+		t.Fatal(err)
+	}
+	appendTo(movedParent, line("m1", "p2", "parent-sess", "user", "and the logs?")+line("m2", "m1", "parent-sess", "assistant", turn("MOVEDMARK")))
+	// Another session that says the same things, in turns of its own.
+	other := filepath.Join(here, "other-sess.jsonl")
+	os.WriteFile(other, []byte(line("o1", "", "other-sess", "user", "why do deploys fail on Mondays?")+line("o2", "o1", "other-sess", "assistant", turn("PREFIXMARK"))), 0o644)
+
+	// A run whose model fails takes nothing, so the next run sends its turns.
+	if out, errs, code := kbRun(t, "claude-code", "", "extract", "--transcript", fork, "--source", "claude", "--final", "--cmd", filepath.Join(dir, "no-such-model")); code == 0 {
+		t.Fatalf("a failing model must fail the run:\n%s\n%s", out, errs)
+	}
+	fromFork := extractFile(fork)
+	fromMoved := extractFile(movedParent)
+	fromOther := extractFile(other)
+
+	ps := prompts()
+	if len(ps) != 4 {
+		t.Fatalf("%d model calls, want 4", len(ps))
+	}
+	count := func(mark string) (n int) {
+		for _, p := range prompts() {
+			n += strings.Count(p, mark+" is what")
+		}
+		return n
+	}
+	if count("FORKMARK") != 30 || count("MOVEDMARK") != 30 || count("PREFIXMARK") != 60 {
+		t.Fatalf("each turn once: fork %d, moved %d, prefix %d (the parent's and the other session's)", count("FORKMARK"), count("MOVEDMARK"), count("PREFIXMARK"))
+	}
+	for i, p := range ps[1:3] {
+		if strings.Contains(p, "PREFIXMARK") || strings.Contains(p, "why do deploys fail") {
+			t.Errorf("prompt %d sent the copied turns again:\n%.400s", i+1, p)
+		}
+	}
+	if !strings.Contains(ps[3], "USER: why do deploys fail on Mondays?") || !strings.Contains(ps[3], "PREFIXMARK") {
+		t.Errorf("the other session's own turns must be read:\n%.400s", ps[3])
+	}
+	names(fromParent, "parent-sess")
+	names(fromFork, "fork-sess")
+	names(fromMoved, "parent-sess")
+	names(fromOther, "other-sess")
+
+	// A range a compaction summary stands for is taken as well: a branch's
+	// copy of it is not sent next to the summary.
+	comp := filepath.Join(here, "comp-sess.jsonl")
+	os.WriteFile(comp, []byte(line("c1", "", "comp-sess", "user", "what about retries?")+line("c2", "c1", "comp-sess", "assistant", turn("COMPACTEDMARK"))), 0o644)
+	st, _ := os.Stat(comp)
+	summary := filepath.Join(dir, "summary.md")
+	os.WriteFile(summary, []byte("Durable learnings: "+strings.Repeat("SUMMARYMARK retries need jitter, see pkg/retry.go. ", 10)), 0o644)
+	if out := must(t, "claude-code", "extract", "--summary", summary, "--session", "comp-sess", "--covers", comp, "--upto", fmt.Sprint(st.Size()), "--compaction", "1", "--cmd", model); !strings.Contains(out, "added 1 claim(s) from compaction summary 1") {
+		t.Fatalf("summary: %s", out)
+	}
+	compFork := filepath.Join(here, "compfork-sess.jsonl")
+	data, _ := os.ReadFile(comp)
+	os.WriteFile(compFork, append(data, line("k1", "c2", "compfork-sess", "user", "next?")+line("k2", "k1", "compfork-sess", "assistant", turn("COMPFORKMARK"))...), 0o644)
+	names(extractFile(compFork), "compfork-sess")
+	if ps := prompts(); len(ps) != 6 || !strings.Contains(ps[4], "SUMMARYMARK") || strings.Contains(ps[4], "COMPACTEDMARK") || !strings.Contains(ps[5], "COMPFORKMARK") || strings.Contains(ps[5], "COMPACTEDMARK") {
+		t.Fatalf("summary then branch: %d calls\n%.300s", len(ps), strings.Join(ps[4:], "\n----\n"))
+	}
+
+	// Rescanning reads nothing again.
+	out := must(t, "", "extract", "--scan", "claude", "--cmd", model)
+	if len(prompts()) != 6 {
+		t.Fatalf("a rescan made %d model call(s):\n%s", len(prompts())-6, out)
+	}
+	// Nor does a restart from the start of every file (read positions lost,
+	// as when a file is rewritten): every turn is found taken.
+	positions, _ := filepath.Glob(filepath.Join(dir, "knowledge", ".kb", "extract", "*.json"))
+	if len(positions) == 0 {
+		t.Fatal("no read positions found")
+	}
+	for _, p := range positions {
+		os.Remove(p)
+	}
+	out = must(t, "", "extract", "--scan", "claude", "--cmd", model)
+	if len(prompts()) != 6 {
+		t.Fatalf("a restart made %d model call(s):\n%s", len(prompts())-6, out)
+	}
+	for _, name := range []string{"fork-sess", "other-sess", "parent-sess", "comp-sess", "compfork-sess"} {
+		if !regexp.MustCompile(`(?m)^` + name + `\.jsonl: skipped \(.*turn\(s\) already read were left out\)$`).MatchString(out) {
+			t.Errorf("%s after a restart:\n%s", name, out)
+		}
+	}
+	// The branched session goes on: only its new turn is read.
+	appendTo(fork, line("f3", "f2", "fork-sess", "user", "and rollbacks?")+line("f4", "f3", "fork-sess", "assistant", turn("RESUMEDMARK")))
+	names(extractFile(fork), "fork-sess")
+	if ps := prompts(); len(ps) != 7 || strings.Contains(ps[6], "FORKMARK") || strings.Contains(ps[6], "PREFIXMARK") || count("RESUMEDMARK") != 30 {
+		t.Fatalf("after the restart: %d calls\n%.400s", len(ps), ps[len(ps)-1])
+	}
+	// The record of taken turns is local state.
+	if st := git(t, dir, "status", "--porcelain"); strings.Contains(st, ".kb") {
+		t.Errorf("local state is not ignored:\n%s", st)
+	}
+}

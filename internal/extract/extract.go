@@ -33,14 +33,21 @@ const GuardEnv = "KB_EXTRACTING"
 type Message struct {
 	Role string
 	Text string
+	// UUID is the line's own id where the format has one (Claude Code). A
+	// copy of the turn in another transcript keeps it.
+	UUID string
 }
 
 // Transcript is the parsed new portion of a session log.
 type Transcript struct {
-	Messages  []Message
-	CWD       string
+	Messages []Message
+	CWD      string
+	// SessionID is the session the file belongs to. In a Claude Code
+	// transcript it is the one on the latest line: the turns a branched
+	// session copied first keep the session they were copied from.
 	SessionID string
 	NewOffset int64
+	Taken     int // turns left out because they were already taken
 }
 
 var reminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
@@ -48,6 +55,12 @@ var reminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`
 // ParseJSONL reads a Claude Code or Codex JSONL transcript from offset.
 // Only complete lines are consumed. Tool calls/results are skipped.
 func ParseJSONL(path string, offset int64) (*Transcript, error) {
+	return parseJSONL(path, offset, -1)
+}
+
+// parseJSONL reads the complete lines from offset up to limit, or to the end
+// of the file when limit is negative.
+func parseJSONL(path string, offset, limit int64) (*Transcript, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -58,6 +71,9 @@ func ParseJSONL(path string, offset int64) (*Transcript, error) {
 		return nil, err
 	}
 	if offset > st.Size() {
+		if limit >= 0 {
+			return &Transcript{NewOffset: offset}, nil // the range is no longer there
+		}
 		offset = 0 // file was rotated or rewritten
 	}
 	t := &Transcript{NewOffset: offset}
@@ -68,10 +84,14 @@ func ParseJSONL(path string, offset int64) (*Transcript, error) {
 	}
 	r := bufio.NewReaderSize(f, 1<<20)
 	pos := offset
+	latest := ""
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
 			break // a partial last line is left for next time
+		}
+		if limit >= 0 && pos+int64(len(line)) > limit {
+			break
 		}
 		pos += int64(len(line))
 		var obj map[string]any
@@ -79,9 +99,16 @@ func ParseJSONL(path string, offset int64) (*Transcript, error) {
 			continue
 		}
 		meta(obj, t)
+		if v, ok := obj["sessionId"].(string); ok && v != "" {
+			latest = v
+		}
 		if m, ok := message(obj); ok {
+			m.UUID, _ = obj["uuid"].(string)
 			t.Messages = append(t.Messages, m)
 		}
+	}
+	if latest != "" {
+		t.SessionID = latest
 	}
 	t.NewOffset = pos
 	return t, nil
@@ -389,11 +416,15 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 	defer unlock()
 	st := loadState(s, abs)
 	var tr *Transcript
+	var turns []string // the turns this run takes, by uuid
 	if strings.HasSuffix(abs, ".jsonl") {
 		tr, err = ParseJSONL(abs, st.Offset)
 		if err != nil {
 			return nil, err
 		}
+		// Turns already taken (copied here by a branched or moved session)
+		// are left out before condensing, so they reach the model once.
+		turns = dropTaken(tr, takenTurns(s))
 	} else {
 		data, err := os.ReadFile(abs)
 		if err != nil {
@@ -421,7 +452,11 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 	}
 	if len(condensed) < s.Cfg.Extract.MinChars && !o.NoMinimum {
 		res.Skipped = fmt.Sprintf("only %d chars of new transcript (min %d)", len(condensed), s.Cfg.Extract.MinChars)
+		if tr.Taken > 0 {
+			res.Skipped += fmt.Sprintf("; %d turn(s) already read were left out", tr.Taken)
+		}
 		if o.Final && !o.DryRun {
+			noteTurns(s, o.Out, abs, o.SessionID, "transcript", turns)
 			return res, saveState(s, abs, tr.NewOffset)
 		}
 		return res, nil
@@ -509,6 +544,9 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 			res.Added = append(res.Added, r.Node.ID)
 		}
 	}
+	// The turns first: if the read position is then not saved, the next
+	// read of this file finds them taken and does not send them again.
+	noteTurns(s, o.Out, abs, o.SessionID, "transcript", turns)
 	return res, saveState(s, abs, tr.NewOffset)
 }
 
