@@ -423,8 +423,8 @@ this machine:
   - memory directories whose project is not established;
   - a status: `up_to_date`, `empty`, `absent`, `pending`, `never_scanned`,
     `disabled` (capture is manual here), `unsupported` (files no adapter reads,
-    or reads only in part), `unresolved` or `failed` (the last background run
-    logged an error).
+    or reads only in part), `unresolved` or `failed` (the last background job
+    of its kind recorded a failure).
 
 It is read-only: it does not register the checkout, takes no lock, does not
 fetch and calls no model. Its exit code is 0 whatever it finds: read

@@ -216,7 +216,7 @@ func TestDoctorHub(t *testing.T) {
 	old := time.Now().Add(-48 * time.Hour)
 	os.Chtimes(transcript, old, old)
 	r = doctorJSON(t)
-	if p := r.problem("hooks are installed, but 1 transcript(s) never read", "no background extraction was ever logged"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan claude --days ") {
+	if p := r.problem("hooks are installed, but 1 transcript(s) never read", "no background extraction was ever recorded"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan claude --days ") {
 		t.Fatalf("idle transcript: %+v\n%s", p, r.dump())
 	}
 
@@ -300,22 +300,75 @@ func TestDoctorHub(t *testing.T) {
 		t.Fatalf("unresolved problem: %+v", p)
 	}
 
-	// A failed background run is "failed", not "never scanned".
-	os.WriteFile(filepath.Join(hubDir, ".kb", "extract.log"), []byte("--- SessionEnd extract s1.jsonl session=s1\nkb: extractor claude: exec: \"claude\": executable file not found in $PATH\nkb: sync after extract: pull failed\n"), 0o644)
+	// Failed background runs, as the jobs a hook starts record them. A
+	// SessionEnd starts the extraction and the memory scan together, and
+	// their output interleaves in one log, so each job records its own
+	// outcome: one job's failure is never taken for the other's.
 	must(t, "", "install", "claude", "--capture", "full")
+	long := strings.Repeat("We traced the hang to the vitest worker pool on Node 24. ", 40)
+	os.WriteFile(transcript, []byte(`{"type":"user","cwd":"`+repo+`","sessionId":"s1","message":{"role":"user","content":"why does pnpm test hang?"}}`+"\n"+
+		`{"type":"assistant","sessionId":"s1","message":{"role":"assistant","content":[{"type":"text","text":"`+long+`"}]}}`+"\n"), 0o644)
+	memDir := filepath.Join(pdir, "memory") // aiproxy's: its transcript ran there
+	os.MkdirAll(memDir, 0o755)
+	notes := filepath.Join(memDir, "notes.md") // no frontmatter: read through the model
+	os.WriteFile(notes, []byte("Notes without frontmatter: the staging cluster rejects images without a digest pin.\n"), 0o644)
+	background := func(label string, args ...string) (string, int) {
+		t.Helper()
+		t.Setenv(extract.BackgroundEnv, label+"\tSessionEnd\ts1.jsonl")
+		defer t.Setenv(extract.BackgroundEnv, "")
+		out, errs, code := kbRun(t, "claude-code", "", args...)
+		return out + errs, code
+	}
+	if out, code := background("memory", "extract", "--scan", "claude-memory", "--cmd", cmd); code != 0 || strings.Contains(out, "error") {
+		t.Fatalf("memory scan: %d %s", code, out)
+	}
+	if _, code := background("extract", "extract", "--transcript", transcript, "--source", "claude", "--session", "s1", "--final", "--cmd", "/nonexistent/model"); code == 0 {
+		t.Fatal("extraction with a missing model succeeded")
+	}
+	memorySource := func(r *doctorReport, dir string) extract.SourceHealth {
+		t.Helper()
+		for _, s := range r.Sources {
+			if s.Adapter == extract.AdapterClaudeMemory && s.Location == dir {
+				return s
+			}
+		}
+		t.Fatalf("no memory source %s\n%s", dir, r.dump())
+		return extract.SourceHealth{}
+	}
 	r = doctorJSON(t)
-	if tr = r.source(t, "claude-code", "transcripts"); tr.Status != extract.StatusFailed || !strings.Contains(tr.Detail, "executable file not found") {
+	if tr = r.source(t, "claude-code", "transcripts"); tr.Status != extract.StatusFailed || !strings.Contains(tr.Detail, "/nonexistent/model") {
 		t.Fatalf("failed extraction: %+v", tr)
 	}
-	if p := r.problem("the last background sync failed: pull failed"); p == nil || p.Fix != "kb sync" {
-		t.Fatalf("failed sync: %+v\n%s", p, r.dump())
+	if m := memorySource(r, memDir); m.Status != extract.StatusUpToDate {
+		t.Fatalf("the extraction's failure was taken for the memory scan's: %+v", m)
 	}
+	// A memory scan reports a file it could not import and goes on: it
+	// exits 0, and its report is what says it failed.
+	os.WriteFile(notes, []byte("Notes without frontmatter, changed: the staging cluster now also rejects latest tags.\n"), 0o644)
+	if out, code := background("memory", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model"); code != 0 || !strings.Contains(out, "notes.md: error: ") {
+		t.Fatalf("failing memory scan: %d %s", code, out)
+	}
+	r = doctorJSON(t)
+	if m := memorySource(r, memDir); m.Status != extract.StatusFailed || !strings.Contains(m.Detail, "notes.md: error: ") {
+		t.Fatalf("failed memory scan: %+v", m)
+	}
+	if unresolved := memorySource(r, unresolved.Location); unresolved.Status != extract.StatusUnresolved {
+		t.Fatalf("a directory the scan skipped is not failed: %+v", unresolved)
+	}
+	if p := r.problem("the last background memory scan"); p == nil || !strings.HasPrefix(p.Fix, "run 'kb extract --scan claude-memory'") {
+		t.Fatalf("memory scan problem: %+v\n%s", p, r.dump())
+	}
+	// Outside a background job nothing is recorded: a scan run by hand
+	// reports to whoever ran it.
+	before := treeState(filepath.Join(hubDir, ".kb", "background"))
+	must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model")
+	sameTree(t, before, treeState(filepath.Join(hubDir, ".kb", "background")))
 
 	// Strictly read-only, also from a repository the hub has never seen
 	// (opening the hub there would normally register the checkout).
 	fresh := mkRemoteRepo(t, base, "fresh")
 	os.Chdir(fresh)
-	before := treeState(hubDir, claude, filepath.Join(home, ".codex"), fresh)
+	before = treeState(hubDir, claude, filepath.Join(home, ".codex"), fresh)
 	out := must(t, "", "doctor")
 	doctorJSON(t)
 	sameTree(t, before, treeState(hubDir, claude, filepath.Join(home, ".codex"), fresh))
@@ -480,6 +533,36 @@ func TestDoctorSyncStates(t *testing.T) {
 	r = doctorJSON(t)
 	if r.Sync.Mode != kb.SyncSnapshot || r.problem("not in a git repository") == nil {
 		t.Fatalf("snapshot: %+v\n%s", r.Sync, r.dump())
+	}
+	// The sync a SessionStart hook starts records its outcome too.
+	t.Setenv(extract.BackgroundEnv, "sync\tSessionStart\ts.jsonl")
+	if _, _, code := kbRun(t, "", "", "--root", hub, "sync", "--quiet"); code == 0 {
+		t.Fatal("sync of a hub outside git succeeded")
+	}
+	t.Setenv(extract.BackgroundEnv, "")
+	r = doctorJSON(t)
+	if run := r.Sync.LastBackgroundSync; run == nil || !run.Failed || run.Event != "SessionStart" {
+		t.Fatalf("background sync: %+v", run)
+	}
+	if p := r.problem("the last background sync failed: sync needs"); p == nil || p.Fix != "kb sync" {
+		t.Fatalf("failed sync: %+v\n%s", p, r.dump())
+	}
+}
+
+// A job a hook starts knows what it is, so it records its own outcome.
+func TestBackgroundJobEnv(t *testing.T) {
+	setupRepo(t)
+	must(t, "", "init")
+	s, err := kb.Discover("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := backgroundCmd(s, hookInput{HookEventName: "SessionEnd", TranscriptPath: "/x/y/abc.jsonl"}, "kb", []string{"extract"}, "memory")
+	env := strings.Join(cmd.Env, "\n")
+	for _, want := range []string{"\n" + extract.GuardEnv + "=1\n", "\n" + extract.BackgroundEnv + "=memory\tSessionEnd\tabc.jsonl"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("background job env lacks %q", want)
+		}
 	}
 }
 

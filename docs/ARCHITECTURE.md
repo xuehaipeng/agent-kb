@@ -937,8 +937,14 @@ answers it in one report.
     listed.
   - Files under a source's roots that no adapter reads, or that are longer
     than an adapter reads, make it `unsupported`.
-  - `failed` comes from the log of the hooks' background runs
-    (`.kb/extract.log`): the last run of a kind logged a `kb:` error.
+  - `failed` means the last background job of that kind recorded a failure.
+    A hook passes each job it starts its kind (`KB_BACKGROUND_RUN`), and
+    the job records its own outcome in `.kb/background/<kind>.json` (local).
+    The log can't be used: SessionEnd starts the extraction and the memory
+    scan together, and their output interleaves in `.kb/extract.log`. A
+    memory scan reports a file or directory it could not import and still
+    exits 0, so its `error:` lines are its failures, and each is attributed
+    to the directory it names.
 - **Recent is not missing.** A transcript the hooks have not read yet is a
   problem only after a day without writes. Until then its session may still
   be running.

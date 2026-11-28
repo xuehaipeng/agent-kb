@@ -1,10 +1,8 @@
 package extract
 
 import (
-	"bufio"
-	"bytes"
+	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -83,7 +81,7 @@ type SourceHealth struct {
 
 	idle   int       // never-read transcripts idle for longer than idleAfter
 	oldest time.Time // oldest file not read as it is now
-	noRuns bool      // a hook reads it, and no background run was ever logged
+	noRuns bool      // a hook reads it, and no background run was ever recorded
 }
 
 // SourceCheck is what a source diagnosis needs from elsewhere.
@@ -205,9 +203,9 @@ func transcriptSource(s *kb.Store, agent, root, by, capture string, last Backgro
 	}
 	if last.Failed {
 		h.Status = StatusFailed
-		h.Detail = fmt.Sprintf("the last background extraction (%s, %s) failed: %s", last.Event, last.File, last.Error)
+		h.Detail = fmt.Sprintf("the last background extraction (%s, %s, %s) failed: %s", last.Event, last.File, last.At, last.Error)
 	}
-	h.noRuns = capture == CaptureHook && !last.logged
+	h.noRuns = capture == CaptureHook && last.Label == ""
 	return h
 }
 
@@ -320,7 +318,7 @@ func claudeMemorySources(s *kb.Store, c SourceCheck, capture string, last Backgr
 		case lerr != nil:
 			h.Status, h.Detail = StatusFailed, "the import ledger cannot be read: "+lerr.Error()
 		case last.Failed && last.mentions(root.Dir):
-			h.Status, h.Detail = StatusFailed, "the last background memory scan failed: "+last.Error
+			h.Status, h.Detail = StatusFailed, fmt.Sprintf("the last background memory scan (%s) failed: %s", last.At, firstLineOf(last, root.Dir))
 		case !root.Mapped && h.Files > 0:
 			h.Status = StatusUnresolved
 		}
@@ -515,7 +513,7 @@ func finish(h *SourceHealth) {
 			// Hooks are installed and every session is still recent: the
 			// first one to end or compact will be read.
 		case h.Capture == CaptureHook && h.noRuns:
-			add(fmt.Sprintf("kb's hooks are installed, but %s and no background extraction was ever logged: check that 'kb' is on the PATH Claude Code runs hooks with", unreadText(h)), scan)
+			add(fmt.Sprintf("kb's hooks are installed, but %s and no background extraction was ever recorded: check that 'kb' is on the PATH Claude Code runs hooks with", unreadText(h)), scan)
 		case h.Capture == CaptureHook:
 			add(fmt.Sprintf("kb's hooks are installed, but %s", unreadText(h)), scan)
 		default:
@@ -566,88 +564,140 @@ func isDir(p string) bool {
 	return err == nil && st.IsDir()
 }
 
-// --- the log of background runs ---
+// --- background runs ---
 
-// BackgroundRun is the last logged run of one kind of background job the
-// Claude Code hooks start ("extract", "memory", "summary", "sync").
+// BackgroundEnv carries, to a job a hook starts in the background, what it
+// is: "<label>\t<hook event>\t<transcript file>". The job records its own
+// outcome (RecordBackgroundRun). Jobs started together write to one log at
+// the same time, so their output there cannot be told apart; each record
+// can.
+const BackgroundEnv = "KB_BACKGROUND_RUN"
+
+// BackgroundRun is the outcome of the last background job of one kind
+// ("extract", "memory", "summary", "sync"), as the job recorded it.
 type BackgroundRun struct {
-	Event  string   `json:"event,omitempty"` // the hook event that started it
-	File   string   `json:"file,omitempty"`  // the transcript it was started for
-	Failed bool     `json:"failed"`
-	Error  string   `json:"error,omitempty"`
-	lines  []string // its output
-	logged bool
+	Label  string `json:"label"`
+	Event  string `json:"event,omitempty"` // the hook event that started it
+	File   string `json:"file,omitempty"`  // the transcript it was started for
+	At     string `json:"at"`
+	Failed bool   `json:"failed"`
+	Error  string `json:"error,omitempty"` // the first error
+	// Errors: every error a memory scan reported, one per directory or file
+	// (a scan reports them and goes on, so it still exits 0).
+	Errors []string `json:"errors,omitempty"`
 }
 
-// mentions reports whether the run's output names a directory with errors.
-func (r BackgroundRun) mentions(dir string) bool {
-	prefix := displayPath(dir) + " ["
-	for _, l := range r.lines {
-		if strings.HasPrefix(l, "kb: ") || strings.HasPrefix(l, "claude memory: error") {
-			return true
+func backgroundPath(s *kb.Store, label string) string {
+	return s.LocalPath("background", kb.Slugify(label)+".json")
+}
+
+// ParseBackgroundEnv reads BackgroundEnv; ok is false when this process is
+// not a background job.
+func ParseBackgroundEnv() (r BackgroundRun, ok bool) {
+	v := os.Getenv(BackgroundEnv)
+	if v == "" {
+		return r, false
+	}
+	f := strings.SplitN(v, "\t", 3)
+	r.Label = f[0]
+	if len(f) > 1 {
+		r.Event = f[1]
+	}
+	if len(f) > 2 {
+		r.File = f[2]
+	}
+	return r, r.Label != ""
+}
+
+// RecordBackgroundRun replaces the record of the last run of its kind. It
+// is local state, written whole and atomically: two runs of a kind ending
+// together leave one of them, which is what "last" can mean then.
+func RecordBackgroundRun(s *kb.Store, r BackgroundRun) error {
+	if r.At == "" {
+		r.At = time.Now().UTC().Format(time.RFC3339)
+	}
+	if len(r.Errors) > 0 {
+		r.Failed = true
+		if r.Error == "" {
+			r.Error = r.Errors[0]
 		}
-		if strings.HasPrefix(l, prefix) && strings.Contains(l, " errors") {
+	}
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = kb.WriteFileIfChanged(backgroundPath(s, r.Label), data)
+	return err
+}
+
+// BackgroundRuns returns the recorded last run of each kind.
+func BackgroundRuns(s *kb.Store) map[string]BackgroundRun {
+	out := map[string]BackgroundRun{}
+	files, _ := filepath.Glob(s.LocalPath("background", "*.json"))
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var r BackgroundRun
+		if json.Unmarshal(data, &r) == nil && r.Label != "" {
+			out[r.Label] = r
+		}
+	}
+	return out
+}
+
+// ReportErrors picks the failures out of a memory scan's report: a scan
+// reports a directory or file it could not import and goes on. Each one is
+// returned whole (a directory's line with its details), so it still names
+// what failed. Every error a directory counts comes with an "error:"
+// detail line; a file the model path could not import is "<file>: error:".
+func ReportErrors(report []string) []string {
+	var out []string
+	for _, entry := range report {
+		failed := false
+		for _, l := range strings.Split(entry, "\n") {
+			t := strings.TrimSpace(l)
+			if strings.Contains(t, ": error: ") || strings.HasPrefix(t, "error: ") {
+				failed = true
+			}
+		}
+		if failed {
+			out = append(out, strings.TrimSpace(entry))
+		}
+	}
+	return out
+}
+
+// mentions reports whether a failed run concerns a memory directory: an
+// error about the directory or a file in it, or one about no directory in
+// particular (the ledger, its lock), which concerns them all.
+func (r BackgroundRun) mentions(dir string) bool {
+	errs := r.Errors
+	if len(errs) == 0 && r.Error != "" {
+		errs = []string{r.Error}
+	}
+	d := displayPath(dir)
+	for _, e := range errs {
+		switch {
+		case strings.HasPrefix(e, d+" [") || strings.HasPrefix(e, d+"/") || strings.HasPrefix(e, d+":"):
 			return true
+		case !strings.HasPrefix(e, "/") && !strings.HasPrefix(e, "~"):
+			return true // not about a path
 		}
 	}
 	return false
 }
 
-// maxLogTail bounds how much of the log is read: the last runs are at its end.
-const maxLogTail = 1 << 20
-
-// BackgroundRuns reads the end of the local log the hooks' background jobs
-// write to (.kb/extract.log) and returns the last run of each kind. A run
-// failed when kb reported an error ("kb: ..."). A sync started after an
-// extraction reports there too, and counts as a sync. Output of anything
-// else appended to the log (a cron job) is attributed to the run before it.
-func BackgroundRuns(s *kb.Store) map[string]BackgroundRun {
-	out := map[string]BackgroundRun{}
-	f, err := os.Open(s.LocalPath("extract.log"))
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-	if st, err := f.Stat(); err == nil && st.Size() > maxLogTail {
-		_, _ = f.Seek(st.Size()-maxLogTail, io.SeekStart)
-	}
-	data, _ := io.ReadAll(f)
-	var label string
-	var cur BackgroundRun
-	flush := func() {
-		if label != "" {
-			out[label] = cur
+// firstLineOf is the error a failed run reported about a directory, on one
+// line: its first error that names the directory, else its first error.
+func firstLineOf(r BackgroundRun, dir string) string {
+	e := r.Error
+	for _, x := range r.Errors {
+		if strings.HasPrefix(x, displayPath(dir)) {
+			e = x
+			break
 		}
 	}
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "--- ") {
-			flush()
-			// --- <event> <label> <transcript file> session=<id>
-			f := strings.Fields(line)
-			label, cur = "", BackgroundRun{logged: true}
-			if len(f) >= 3 {
-				cur.Event, label = f[1], f[2]
-			}
-			if len(f) >= 4 && !strings.HasPrefix(f[3], "session=") {
-				cur.File = f[3]
-			}
-			continue
-		}
-		if label == "" {
-			continue // the start of the tail, or lines before any run
-		}
-		if msg, ok := strings.CutPrefix(line, "kb: sync after extract: "); ok {
-			out["sync"] = BackgroundRun{Event: cur.Event, File: cur.File, Failed: true, Error: msg, logged: true}
-			continue
-		}
-		cur.lines = append(cur.lines, line)
-		if msg, ok := strings.CutPrefix(line, "kb: "); ok && !cur.Failed {
-			cur.Failed, cur.Error = true, msg
-		}
-	}
-	flush()
-	return out
+	return strings.Join(strings.Fields(e), " ")
 }
