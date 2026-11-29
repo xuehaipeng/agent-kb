@@ -31,6 +31,11 @@ Only evidence-backed rules are delivered. A rule you inferred yourself (no
 does not steer every other agent. Ask the user, then
 `kb verify <id> --confirm -e "user confirmed"`.
 
+When rules don't all fit a session, global rules give way first. If the user
+says a global rule must reach every session and every subagent, mark it core
+(`kb rules core <id>`, or `--core` with `kb add rule ... --global`); only on
+the user's word, never because a rule looks important to you.
+
 ## Retrieve (cheap, do this first)
 
 ```bash
