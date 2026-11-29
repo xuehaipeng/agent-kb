@@ -80,15 +80,41 @@ type ImportOptions struct {
 	Force    bool     // re-import even if the file is unchanged
 	Projects []string // hub: only import what belongs to these projects
 	Out      io.Writer
-	// AcceptConflicts settles import conflicts after a merge by hand: the
+	// Accept settles the import conflicts named, after a merge by hand: a
+	// memory directory (its blocked move to another project, and every
+	// conflict in it) or an entry id (the conflict of its source). The
 	// entries as they are now become the baseline for their sources.
-	AcceptConflicts bool
+	// Nothing else is settled: one scan covers every project.
+	Accept []string
 	// Plan: run the Claude memory scan as a plan (PlanClaudeMemory) and
 	// collect its decisions here.
 	Plan *MemoryPlan
 	// Settings names extra Claude Code settings files to read for a memory
 	// directory override (what a session got through --settings).
 	Settings []string
+}
+
+// acceptsDir reports whether a memory directory was named to accept.
+func (o ImportOptions) acceptsDir(dir string) bool {
+	for _, v := range o.Accept {
+		if d := expandHome(v); isDir(d) {
+			if abs, err := filepath.Abs(d); err == nil && kb.RealPath(abs) == kb.RealPath(dir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// accepts reports whether the conflict of the source of entry, in dir, was
+// named to accept: by its entry id or by its directory.
+func (o ImportOptions) accepts(dir, entry string) bool {
+	for _, v := range o.Accept {
+		if entry != "" && v == entry {
+			return true
+		}
+	}
+	return o.acceptsDir(dir)
 }
 
 func (o ImportOptions) wants(project string) bool {

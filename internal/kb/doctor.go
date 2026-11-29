@@ -89,6 +89,15 @@ type SyncHealth struct {
 	// LocalUpstream: the local branch this branch tracks instead of a
 	// remote one (it shares nothing).
 	LocalUpstream string `json:"local_upstream,omitempty"`
+	// UntrackedFetch: a commit of the upstream branch that a fetch by URL
+	// brought and the remote-tracking ref lacks. Ahead and behind are
+	// counted against the tracking ref, so they leave it out.
+	UntrackedFetch string `json:"untracked_fetch,omitempty"`
+	// RewoundFetch: an older commit of the upstream branch than the
+	// tracking ref's, seen by a fetch after the tracking ref last moved (or
+	// in an order that cannot be told): the remote's branch may have been
+	// rewound, so commits counted as shared may be gone from it.
+	RewoundFetch string `json:"rewound_fetch,omitempty"`
 }
 
 // Sync reports how the knowledge is shared. It runs read-only git
@@ -142,54 +151,94 @@ func (s *Store) Sync() SyncHealth {
 		}
 	}
 	merge, _ := Git(top, "config", "--get", "branch."+h.Branch+".merge")
-	h.LastFetch = lastFetch(top, h.Remote, h.Upstream, strings.TrimPrefix(merge, "refs/heads/"))
+	h.LastFetch, h.UntrackedFetch, h.RewoundFetch = lastFetch(top, h.Remote, h.Upstream, strings.TrimPrefix(merge, "refs/heads/"))
 	return h
 }
 
-// lastFetch is when the upstream's remote was last fetched, or its
-// remote-tracking ref last moved (a clone writes no FETCH_HEAD). FETCH_HEAD
-// is rewritten by a fetch of any remote, so its time counts only when it
-// lists a fetch from the upstream's remote. The URL is compared here and
-// never reported.
-func lastFetch(top, remote, upstream, branch string) string {
-	var at time.Time
-	url, _ := Git(top, "remote", "get-url", remote)
-	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil && url != "" {
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(top, p)
-		}
-		if st, err := os.Stat(p); err == nil && fetchedFrom(p, url, branch) {
-			at = st.ModTime()
-		}
-	}
+// lastFetch is when the upstream was last brought up to date, and what a
+// later look at the remote saw that the tracking ref does not show.
+//
+// The remote-tracking ref's reflog says when it last moved (a clone writes
+// no FETCH_HEAD). FETCH_HEAD is rewritten by any fetch, appended to by
+// "git fetch --append", and a fetch by URL ("git fetch <url> main") writes
+// the upstream branch's line without moving the tracking ref. So its last
+// line for the upstream branch is the latest look at it, and FETCH_HEAD's
+// time counts only when that line is the tracking ref's own commit. A
+// commit there the tracking ref lacks is reported (untracked); so is an
+// older one seen after the tracking ref last moved, or when that order is
+// not known: the remote's branch moved back (rewound). The URL is compared
+// here and never reported.
+func lastFetch(top, remote, upstream, branch string) (at, untracked, rewound string) {
+	var refMoved time.Time
 	if out, err := Git(top, "reflog", "show", "-n1", "--date=iso-strict", "--format=%gd", "refs/remotes/"+upstream); err == nil {
 		if i, j := strings.LastIndex(out, "@{"), strings.LastIndex(out, "}"); i >= 0 && j > i {
-			if t, err := time.Parse(time.RFC3339, out[i+2:j]); err == nil && t.After(at) {
-				at = t
+			if t, err := time.Parse(time.RFC3339, out[i+2:j]); err == nil {
+				refMoved = t
 			}
 		}
 	}
-	if at.IsZero() {
-		return ""
+	when := refMoved
+	url, _ := Git(top, "remote", "get-url", remote)
+	tracking, _ := Git(top, "rev-parse", "--verify", "--quiet", "refs/remotes/"+upstream)
+	short := func(c string) string {
+		if len(c) > 12 {
+			return c[:12]
+		}
+		return c
 	}
-	return at.UTC().Format(time.RFC3339)
-}
-
-// fetchedFrom reports whether a FETCH_HEAD lists the upstream branch as
-// fetched from url (git writes "branch '<name>' of <url>"): a fetch of
-// another branch of the same remote did not update the upstream.
-func fetchedFrom(fetchHead, url, branch string) bool {
-	data, err := os.ReadFile(fetchHead)
-	if err != nil || branch == "" {
-		return false
-	}
-	want := "branch '" + branch + "' of " + fetchHeadURL(url)
-	for _, l := range strings.Split(string(data), "\n") {
-		if strings.HasSuffix(strings.TrimSpace(l), want) {
-			return true
+	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil && url != "" && tracking != "" {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(top, p)
+		}
+		if st, err := os.Stat(p); err == nil {
+			seen := fetchedCommits(p, url, branch)
+			for _, c := range seen {
+				if c == tracking {
+					continue
+				}
+				if _, err := Git(top, "merge-base", "--is-ancestor", c, tracking); err != nil {
+					untracked = short(c) // a commit the tracking ref lacks
+				}
+			}
+			if n := len(seen); n > 0 {
+				switch latest := seen[n-1]; {
+				case latest == tracking:
+					if st.ModTime().After(when) {
+						when = st.ModTime()
+					}
+				case untracked == "" && (refMoved.IsZero() || st.ModTime().Truncate(time.Second).After(refMoved)):
+					// An older commit than the tracking ref's, seen after it
+					// moved (or in an order that cannot be told).
+					rewound = short(latest)
+				}
+			}
 		}
 	}
-	return false
+	if !when.IsZero() {
+		at = when.UTC().Format(time.RFC3339)
+	}
+	return at, untracked, rewound
+}
+
+// fetchedCommits are the commits a FETCH_HEAD records for the upstream
+// branch fetched from url, oldest first (git writes "<commit>\t...\tbranch
+// '<name>' of <url>", and --append adds lines at the end). None when it
+// records none: a fetch of another branch or remote says nothing of it.
+func fetchedCommits(fetchHead, url, branch string) []string {
+	data, err := os.ReadFile(fetchHead)
+	if err != nil || branch == "" {
+		return nil
+	}
+	want := "branch '" + branch + "' of " + fetchHeadURL(url)
+	var out []string
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.HasSuffix(strings.TrimSpace(l), want) {
+			if f := strings.Fields(l); len(f) > 0 {
+				out = append(out, f[0])
+			}
+		}
+	}
+	return out
 }
 
 // fetchHeadURL is a remote URL as git writes it into FETCH_HEAD: without
@@ -203,4 +252,39 @@ func fetchHeadURL(url string) string {
 	}
 	url = strings.TrimRight(url, "/")
 	return strings.TrimSuffix(url, ".git")
+}
+
+// ShellPath writes a path for a command someone copies into a shell: under
+// the home directory as ~/... (the tilde outside any quotes, so the shell
+// still expands it), and single-quoted when it holds anything the shell
+// would split or expand. A printed repair must act on the path it names.
+func ShellPath(p string) string {
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, h := range []string{home, RealPath(home)} {
+			rel, err := filepath.Rel(h, p)
+			switch {
+			case err != nil || strings.HasPrefix(rel, ".."):
+			case rel == ".":
+				return "~"
+			default:
+				return "~/" + ShellWord(filepath.ToSlash(rel))
+			}
+		}
+	}
+	return ShellWord(p)
+}
+
+// ShellWord quotes a word for a POSIX shell when it needs it.
+func ShellWord(w string) string {
+	safe := w != ""
+	for _, r := range w {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./,:@%+=", r)) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }

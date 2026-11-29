@@ -111,7 +111,8 @@ Capture and integration:
   kb extract --scan memories|claude-memory|codex-memory|hermes-memory|antigravity-memory [-p project]... [--force]
                               import what agents saved in their own memory (only changed files). Claude Code's
                               typed memory files are imported without a model and tracked: an edit updates the
-                              same entry, a deleted file is flagged; [--accept-conflicts] after merging by hand
+                              same entry, a deleted file is flagged; [--accept-conflicts <memory dir | entry id>]...
+                              after merging by hand: settles only the conflicts named
   kb extract --sources        which memory directories a scan sees, whose they are, and how far back transcripts go
   kb extract --map-root <dir>=<project>   say whose a shared memory directory is (local; <dir>= removes it)
   kb hook claude              Claude Code hook entry point (reads hook JSON on stdin)
@@ -932,10 +933,11 @@ func (a *App) cmdExtract(args []string) error {
 	f.str(&cmdStr, "", "override extractor command (space separated)", "cmd")
 	f.boolean(&o.Final, "advance the offset even if too short", "final")
 	f.boolean(&o.DryRun, "print the prompt, do not call a model", "dry-run")
-	var thenSync, forceImport, acceptConflicts bool
+	var thenSync, forceImport bool
+	var accept []string
 	f.boolean(&thenSync, "run 'kb sync' afterwards (hub mode)", "sync")
 	f.boolean(&forceImport, "memory scans: re-import unchanged files", "force")
-	f.boolean(&acceptConflicts, "memory scans: after merging a conflict by hand, take the entries as they are now", "accept-conflicts")
+	f.list(&accept, false, "memory scans: after merging by hand, settle the conflicts of this memory directory or entry id (repeatable)", "accept-conflicts")
 	var scanProjects []string
 	f.list(&scanProjects, true, "memory scans: only these projects (hub)", "p", "project")
 	var summaryFile, covers string
@@ -949,8 +951,22 @@ func (a *App) cmdExtract(args []string) error {
 	f.list(&mapRoots, false, "memory scans: <directory>=<project>, record whose a shared memory directory is (local)", "map-root")
 	f.list(&settingsFiles, false, "memory scans: also read this Claude Code settings file (what --settings gave a session)", "settings")
 	f.boolean(&sources, "report the memory directories a scan sees, whose they are, and transcript retention", "sources")
-	if _, err := f.parse(args); err != nil {
+	pos, err := f.parse(args)
+	if err != nil {
 		return err
+	}
+
+	for _, v := range accept {
+		// A bare --accept-conflicts would take the next flag as its value.
+		if strings.HasPrefix(v, "-") || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("--accept-conflicts names what to settle: a memory directory or an entry id (got %q); one scan covers every project, so nothing is settled without a name", v)
+		}
+	}
+	// Everything kb extract takes is a flag value: a stray word is most
+	// often half of a path with a space, which must not be dropped silently
+	// (the rest of the path would be acted on instead).
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected argument(s) %q: kb extract takes flags only (quote a path that contains spaces)", pos)
 	}
 	if thenSync {
 		defer func() {
@@ -988,7 +1004,7 @@ func (a *App) cmdExtract(args []string) error {
 		if scan == "memories" {
 			which = "all"
 		}
-		report := extract.ScanMemories(s, which, extract.ImportOptions{Command: command, DryRun: o.DryRun, Force: forceImport, Projects: scanProjects, Out: a.Stderr, AcceptConflicts: acceptConflicts, Settings: settingsFiles})
+		report := extract.ScanMemories(s, which, extract.ImportOptions{Command: command, DryRun: o.DryRun, Force: forceImport, Projects: scanProjects, Out: a.Stderr, Accept: accept, Settings: settingsFiles})
 		a.out("%s\n", strings.Join(report, "\n"))
 		a.scanErrors = extract.ReportErrors(report)
 		return nil

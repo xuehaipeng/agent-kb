@@ -110,7 +110,7 @@ func (a *App) cmdSync(args []string) error {
 	}
 	if upstream == "" {
 		if _, err := kb.Git(top, "remote", "get-url", "origin"); err != nil {
-			a.out("no remote 'origin': knowledge is committed locally only (git -C %s remote add origin <url>)\n", top)
+			a.out("no remote 'origin': knowledge is committed locally only (git -C %s remote add origin <url>)\n", kb.ShellPath(top))
 			return nil
 		}
 	}

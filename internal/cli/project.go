@@ -227,7 +227,7 @@ func (a *App) cmdHub(args []string) error {
 		a.printResult(res)
 		a.out("hub ready at %s\nnext: kb install claude codex   (user-wide: every repo gets the pointer)\n", dir)
 		if remote == "" {
-			a.out("      add a private remote to share with other machines/Hermes: git -C %s remote add origin <url> && kb sync\n", dir)
+			a.out("      add a private remote to share with other machines/Hermes: git -C %s remote add origin <url> && kb sync\n", kb.ShellPath(dir))
 		}
 		if dir != kb.HubHome() {
 			a.out("      export KB_HOME=%s\n", dir)

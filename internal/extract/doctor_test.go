@@ -1,8 +1,12 @@
 package extract
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/xuehaipeng/agent-kb/internal/kb"
 )
 
 // ReportErrors reads the reports the scans really print: a directory's
@@ -30,5 +34,37 @@ func TestReportErrors(t *testing.T) {
 	}
 	if got := ReportErrors([]string{good, displayPath(other) + ": skipped (not in the selected projects)"}); len(got) != 0 {
 		t.Fatalf("no errors expected: %q", got)
+	}
+}
+
+// Store discovery runs git: it is asked once per directory, however many
+// sessions started there.
+func TestFeedsAskedOncePerDirectory(t *testing.T) {
+	s := testStore(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	dir := filepath.Join(claudeDir(), "projects", "-x")
+	os.MkdirAll(dir, 0o755)
+	for i := 0; i < 200; i++ {
+		line := `{"type":"user","cwd":"` + s.CodeRoot + `","sessionId":"s","message":{"role":"user","content":"hi"}}` + "\n"
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("s%03d.jsonl", i)), []byte(line), 0o644)
+	}
+	calls := map[string]int{}
+	d := DiagnoseSources(s, SourceCheck{
+		HooksAt: func(string) map[string]bool { return map[string]bool{"SessionEnd": true, "PreCompact": true} },
+		Feeds:   func(dir string) bool { calls[kb.RealPath(dir)]++; return true },
+	})
+	if calls[kb.RealPath(s.CodeRoot)] != 1 {
+		t.Fatalf("store discovery ran %d times for 200 sessions from one directory", calls[kb.RealPath(s.CodeRoot)])
+	}
+	for dir, n := range calls {
+		if n > 1 {
+			t.Fatalf("store discovery ran %d times for %s", n, dir)
+		}
+	}
+	for _, h := range d.Sources {
+		if h.Adapter == "claude-transcript" && (h.Files != 200 || h.Capture != CaptureHook) {
+			t.Fatalf("transcripts: %+v", h)
+		}
 	}
 }
