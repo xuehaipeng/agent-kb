@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,8 +79,8 @@ func parseJSONL(path string, offset, limit int64) (*Transcript, error) {
 		if limit >= 0 {
 			return &Transcript{NewOffset: offset}, nil // the range is no longer there
 		}
-		offset = 0 // file was rotated or rewritten
 	}
+	offset = ReadFrom(offset, st.Size())
 	t := &Transcript{NewOffset: offset}
 	// Read the head for session metadata even when resuming mid-file.
 	readHead(f, t)
@@ -120,6 +121,16 @@ func parseJSONL(path string, offset, limit int64) (*Transcript, error) {
 }
 
 // ReadMeta reads only session metadata (cwd, session id) from a transcript.
+// ReadFrom is where reading a transcript resumes: at the recorded offset,
+// or from its start when the file is now shorter than that (rotated or
+// rewritten).
+func ReadFrom(offset, size int64) int64 {
+	if offset > size {
+		return 0
+	}
+	return offset
+}
+
 func ReadMeta(path string) (*Transcript, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -445,9 +456,7 @@ func Run(s *kb.Store, o Options) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if int64(len(data)) < st.Offset {
-			st.Offset = 0
-		}
+		st.Offset = ReadFrom(st.Offset, int64(len(data)))
 		tr = &Transcript{Messages: []Message{{Role: "notes", Text: string(data[st.Offset:])}}, NewOffset: int64(len(data))}
 	}
 	if o.SessionID == "" {
@@ -750,7 +759,6 @@ type ScanOptions struct {
 // extracts each (offsets make repeated scans incremental).
 func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 	home := o.Home
-	var pattern func(string) bool
 	var root string
 	var actor kb.Actor
 	switch o.Source {
@@ -763,16 +771,12 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 			home = filepath.Join(h, ".codex")
 		}
 		root = filepath.Join(home, "sessions")
-		pattern = func(name string) bool {
-			return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
-		}
 		actor = kb.Actor{Producer: "codex"}
 	case "claude":
 		if home == "" {
 			home = claudeDir() // honors CLAUDE_CONFIG_DIR
 		}
 		root = filepath.Join(home, "projects")
-		pattern = func(name string) bool { return strings.HasSuffix(name, ".jsonl") }
 		actor = kb.Actor{Producer: "claude-code"}
 	default:
 		return nil, fmt.Errorf("unknown scan source %q (codex or claude)", o.Source)
@@ -786,16 +790,12 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 		repo = s.CodeRoot
 	}
 	var files []string
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
+	found, _ := DiscoverTranscripts(o.Source, root)
+	for _, f := range found {
+		if info, err := os.Stat(f); err == nil && info.ModTime().After(cutoff) {
+			files = append(files, f)
 		}
-		if !info.IsDir() && pattern(info.Name()) && info.ModTime().After(cutoff) {
-			files = append(files, p)
-		}
-		return nil
-	})
-	sort.Strings(files)
+	}
 	var report []string
 	for _, f := range files {
 		tr, err := ReadMeta(f)
@@ -836,6 +836,34 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 		report = append(report, fmt.Sprintf("no %s sessions for %s in the last %d day(s) under %s", o.Source, where, o.Days, root))
 	}
 	return report, nil
+}
+
+// DiscoverTranscripts lists an agent's session transcripts under root, in
+// every directory below it (a Claude Code subagent's transcript sits in its
+// session's directory). Paths that could not be read are returned with the
+// error, so that "nothing found" is not mistaken for "nothing there".
+func DiscoverTranscripts(source, root string) (files []string, unreadable map[string]error) {
+	match := func(name string) bool { return strings.HasSuffix(name, ".jsonl") }
+	if source == "codex" {
+		match = func(name string) bool {
+			return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
+		}
+	}
+	unreadable = map[string]error{}
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			if p != root || !errors.Is(err, fs.ErrNotExist) {
+				unreadable[p] = err
+			}
+			return nil
+		case !d.IsDir() && match(d.Name()):
+			files = append(files, p)
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files, unreadable
 }
 
 func within(root, p string) bool {

@@ -425,17 +425,22 @@ this machine:
   synchronized.
 - **Agents** (Claude Code, Codex, Antigravity, Hermes): the report covers four
   things.
-  - The kb hooks a Claude Code session started here actually gets, from every
-    settings file it reads, not from what the install recorded.
+  - The kb hooks a Claude Code session started here actually runs: from every
+    settings file it reads, after Claude Code's precedence (`disableAllHooks`,
+    managed `allowManagedHooksOnly`), not from what the install recorded.
   - The capture mode they amount to: `full`, `partial` or `manual`.
   - Hooks the install recorded that are gone.
   - Whether the skill, pointer, AGENTS.md block or managed rules file still
     match what this kb writes.
 - **Sources** (Claude Code transcripts and memory, Codex sessions and memory,
   Hermes and Antigravity memory): for each one, the report gives:
-  - where it was found, and the adapter that reads it;
+  - where it was found (every root, for a source with several), and the
+    adapter that reads it;
+  - for Claude Code transcripts, whether the repository each session ran in
+    captures it (`mixed` when some projects do and others don't);
   - when content was last taken from it;
-  - files never read;
+  - files never read, files it cannot read, and imported notes that were
+    deleted while their entries still stand;
   - memory directories whose project is not established;
   - a status: `up_to_date`, `empty`, `absent`, `pending`, `never_scanned`,
     `disabled` (capture is manual here), `unsupported` (files no adapter reads,

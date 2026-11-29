@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -35,8 +36,11 @@ type AgentHealth struct {
 	// only when a scan is run.
 	Capture string `json:"capture"`
 	// Hooks: the kb hook events a Claude Code session started here gets,
-	// from every settings file it reads (user, project, local).
-	Hooks         []string       `json:"hooks"`
+	// from every settings file it reads (user, project, local, managed),
+	// after disableAllHooks and allowManagedHooksOnly.
+	Hooks []string `json:"hooks"`
+	// HooksOff says what turns configured kb hooks off here, if anything.
+	HooksOff      string         `json:"hooks_off,omitempty"`
 	Installations []Installation `json:"installations"`
 	Problems      []kb.Problem   `json:"-"`
 }
@@ -246,10 +250,14 @@ func pointerState(s *kb.Store, claudeMD string) string {
 	case !filepath.IsAbs(p):
 		p = filepath.Join(filepath.Dir(claudeMD), p)
 	}
-	if kb.RealPath(p) != kb.RealPath(filepath.Join(s.Dir, "POINTER.md")) {
+	// Compared by its directory: the file itself may be missing, and a
+	// missing file's path cannot be resolved.
+	if filepath.Base(p) != "POINTER.md" || kb.RealPath(filepath.Dir(p)) != kb.RealPath(s.Dir) {
 		return TemplateForeign
 	}
-	return TemplateCurrent
+	// The import works only if the file it names is there, and says what
+	// this kb would write.
+	return fileState(p, Pointer())
 }
 
 // hasBlock reports whether a file holds a kb managed block.
@@ -337,23 +345,18 @@ func diagnoseClaude(s *kb.Store) AgentHealth {
 	repo := repoRoot(s)
 	userSettings := filepath.Join(claudeDir(), "settings.json")
 
-	// What a session started here gets: every settings file it reads.
-	here := map[string]bool{}
-	files := []string{userSettings}
-	if repo != "" {
-		files = append(files, claudeRepoSettings(repo)...)
+	// What a session started here gets, after Claude Code's settings
+	// precedence: hooks merge across levels, and disableAllHooks or
+	// allowManagedHooksOnly can turn them off.
+	eff := EffectiveClaudeHooks(repo)
+	a.Hooks = sortedKeys(eff.Hooks)
+	a.Capture = captureOf(eff.Hooks)
+	a.HooksOff = eff.Off
+	if eff.Off != "" && len(eff.Configured) > 0 {
+		a.Problems = append(a.Problems, kb.Problem{Area: "agent", Subject: "claude-code",
+			Message: strings.Join(sortedKeys(eff.Configured), ", ") + " are configured, but " + eff.Off + ": sessions here get no rules at start and nothing is captured",
+			Fix:     eff.Fix})
 	}
-	for _, f := range files {
-		hs, err := kbHooks(f)
-		if err != nil {
-			continue // reported with the installation that owns the file
-		}
-		for h := range hs {
-			here[h] = true
-		}
-	}
-	a.Hooks = sortedKeys(here)
-	a.Capture = captureOf(here)
 
 	// Recorded installations, and unrecorded ones kb's files show.
 	scopes := sortedScopes(rec.Claude)
@@ -618,4 +621,142 @@ func diagnoseAntigravity(s *kb.Store) AgentHealth {
 func diagnoseHermes(s *kb.Store) AgentHealth {
 	home, _ := os.UserHomeDir()
 	return pointerInstallations(s, "hermes", []place{{scope: "user", skill: filepath.Join(home, ".hermes", "skills", "kb", "SKILL.md"), skillText: hermesSkillTmpl}})
+}
+
+// --- Claude Code's settings precedence ---
+
+// ManagedSettingsDir is where Claude Code's managed settings file and its
+// drop-in directory live on this system. A variable so tests can move it.
+var ManagedSettingsDir = func() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "/Library/Application Support/ClaudeCode"
+	case "windows":
+		return `C:\Program Files\ClaudeCode`
+	}
+	return "/etc/claude-code"
+}
+
+// settingsLayer is one Claude Code settings file, read for what decides
+// which kb hooks run.
+type settingsLayer struct {
+	path    string
+	managed bool
+	hooks   map[string]bool
+	disable *bool // disableAllHooks, when the file sets it
+	only    bool  // allowManagedHooksOnly (managed settings only)
+}
+
+// claudeLayers are the settings files a session started in repo reads,
+// lowest precedence first: user, project, local, then managed settings
+// and their drop-ins (Claude Code's own order). Files that do not exist or
+// cannot be parsed are left out: Claude Code cannot use them either.
+func claudeLayers(repo string) []settingsLayer {
+	files := []struct {
+		path    string
+		managed bool
+	}{{filepath.Join(claudeDir(), "settings.json"), false}}
+	if repo != "" {
+		for _, f := range claudeRepoSettings(repo) {
+			files = append(files, struct {
+				path    string
+				managed bool
+			}{f, false})
+		}
+	}
+	dir := ManagedSettingsDir()
+	drop, _ := filepath.Glob(filepath.Join(dir, "managed-settings.d", "*.json"))
+	sort.Strings(drop)
+	for _, f := range append([]string{filepath.Join(dir, "managed-settings.json")}, drop...) {
+		files = append(files, struct {
+			path    string
+			managed bool
+		}{f, true})
+	}
+	var out []settingsLayer
+	for _, f := range files {
+		data, err := os.ReadFile(f.path)
+		if err != nil {
+			continue
+		}
+		var root map[string]any
+		if json.Unmarshal(data, &root) != nil {
+			continue
+		}
+		hooks, _ := kbHooks(f.path)
+		l := settingsLayer{path: f.path, managed: f.managed, hooks: hooks}
+		if v, ok := root["disableAllHooks"].(bool); ok {
+			l.disable = &v
+		}
+		if v, ok := root["allowManagedHooksOnly"].(bool); ok && f.managed {
+			l.only = v
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// ClaudeHooks is what decides which kb hooks a Claude Code session runs.
+type ClaudeHooks struct {
+	Hooks      map[string]bool // kb hook events that run
+	Configured map[string]bool // kb hook events in some settings file
+	Off        string          // what turns configured hooks off ("" when nothing does)
+	Fix        string          // what turns them back on
+}
+
+// EffectiveClaudeHooks applies Claude Code's settings precedence to the kb
+// hooks of a session started in repo ("" for a directory outside any
+// repository): hooks merge across levels; disableAllHooks takes the value
+// of the highest-precedence file that sets it, but set below managed
+// settings it cannot turn off managed hooks; managed allowManagedHooksOnly
+// turns off every other hook. Settings a file cannot hold (an MDM profile,
+// the Windows registry, server-managed settings, --settings) are not seen.
+func EffectiveClaudeHooks(repo string) ClaudeHooks {
+	h := ClaudeHooks{Hooks: map[string]bool{}, Configured: map[string]bool{}}
+	var disable, managedDisable *settingsLayer
+	only := ""
+	layers := claudeLayers(repo)
+	for i := range layers {
+		l := &layers[i]
+		for ev := range l.hooks {
+			h.Configured[ev] = true
+		}
+		if l.disable != nil {
+			disable = l
+			if l.managed {
+				managedDisable = l
+			}
+		}
+		if l.only {
+			only = l.path
+		}
+	}
+	userOff := disable != nil && *disable.disable
+	managedOff := managedDisable != nil && *managedDisable.disable
+	for _, l := range layers {
+		switch {
+		case managedOff:
+		case l.managed:
+			for ev := range l.hooks {
+				h.Hooks[ev] = true
+			}
+		case userOff || only != "":
+		default:
+			for ev := range l.hooks {
+				h.Hooks[ev] = true
+			}
+		}
+	}
+	switch {
+	case managedOff:
+		h.Off, h.Fix = "disableAllHooks is true in "+display(managedDisable.path)+" (managed settings)", "ask whoever manages "+display(managedDisable.path)+" (managed settings) to allow hooks"
+	case userOff:
+		h.Off, h.Fix = "disableAllHooks is true in "+display(disable.path), "remove disableAllHooks from "+display(disable.path)+" (or set it to false)"
+	case only != "":
+		h.Off, h.Fix = "allowManagedHooksOnly is true in "+display(only)+" (managed settings)", "ask whoever manages "+display(only)+" to allow these hooks, or to install kb's hooks in managed settings"
+	}
+	if h.Off != "" && len(h.Hooks) == len(h.Configured) {
+		h.Off, h.Fix = "", "" // nothing kb configured is turned off
+	}
+	return h
 }

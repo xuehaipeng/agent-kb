@@ -62,19 +62,12 @@ func (a *App) cmdDoctor(args []string) error {
 func diagnose(s *kb.Store) *doctorReport {
 	r := &doctorReport{Version: doctorVersion, Store: s.Info(), Sync: syncReport{SyncHealth: s.Sync()}}
 	r.Agents = install.Diagnose(s)
-	hooks := map[string]bool{}
-	for _, ag := range r.Agents {
-		if ag.Agent == "claude-code" {
-			for _, h := range ag.Hooks {
-				hooks[h] = true
-			}
-		}
-	}
 	runs := extract.BackgroundRuns(s)
 	if run, ok := runs["sync"]; ok {
 		r.Sync.LastBackgroundSync = &run
 	}
-	sr := extract.DiagnoseSources(s, extract.SourceCheck{ClaudeHooks: hooks})
+	// A session is captured by the hooks of the repository it ran in.
+	sr := extract.DiagnoseSources(s, extract.SourceCheck{HooksAt: func(repo string) map[string]bool { return install.EffectiveClaudeHooks(repo).Hooks }})
 	r.Sources, r.SourcesElsewhere = sr.Sources, sr.Elsewhere
 
 	r.Problems = append(r.Problems, storeProblems(r)...)
@@ -128,7 +121,12 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		if branch == "" {
 			branch = "HEAD"
 		}
-		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), "kb sync (pushes and sets the upstream)")
+		// kb sync sets the upstream only on a remote named origin.
+		fix := "kb sync (pushes and sets the upstream)"
+		if h.Remote != "origin" {
+			fix = fmt.Sprintf("git -C %s push -u %s %s (kb sync then keeps it in step)", displayDir(top), h.Remote, branch)
+		}
+		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), fix)
 	case kb.SyncGit:
 		asOf := "never fetched"
 		if h.LastFetch != "" {
@@ -142,6 +140,10 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		}
 		if t, err := time.Parse(time.RFC3339, h.LastFetch); err == nil && time.Since(t) > 7*24*time.Hour {
 			add(fmt.Sprintf("%s was last fetched %d day(s) ago, so what the remote holds is not known here (kb doctor does not fetch)", h.Upstream, int(time.Since(t).Hours()/24)), "kb sync")
+		} else if h.LastFetch == "" {
+			// FETCH_HEAD is from another remote and the ref's history is
+			// gone: say so rather than take the other fetch for this one.
+			add(fmt.Sprintf("when %s was last fetched is not known, so what the remote holds is not known here (kb doctor does not fetch)", h.Upstream), "kb sync")
 		}
 	}
 	if h.Uncommitted > 0 && h.Mode != kb.SyncSnapshot {

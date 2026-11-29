@@ -131,12 +131,9 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 	}
 	// The whole file, always: what is hashed is what the file says, so a
 	// change anywhere in it is seen, however long the file is.
-	data, err := os.ReadFile(src.Path)
+	content, hash, err := sourceContent(src)
 	if err != nil {
 		return nil, err
-	}
-	if src.Content != "" || src.Prepared {
-		data = []byte(src.Content)
 	}
 	// The source's own date, not the time of this import: the date it
 	// records about itself, or else its modification time.
@@ -147,8 +144,6 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 			sourceDate = st.ModTime().UTC()
 		}
 	}
-	content := importContent(data)
-	hash := importHash(content, src.Applies)
 	key, err := src.key()
 	if err != nil {
 		return nil, err
@@ -353,6 +348,20 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 // importContent is what an import reads from a file: all of it, without
 // kb's own managed blocks (pointer, delivered rules), which are never
 // imported back.
+// sourceContent is what an import of src reads, and the hash it records
+// for it. kb doctor compares the same hash to tell a changed source.
+func sourceContent(src FileSource) (content, hash string, err error) {
+	data, err := os.ReadFile(src.Path)
+	if err != nil {
+		return "", "", err
+	}
+	if src.Content != "" || src.Prepared {
+		data = []byte(src.Content)
+	}
+	content = importContent(data)
+	return content, importHash(content, src.Applies), nil
+}
+
 func importContent(data []byte) string {
 	return strings.TrimSpace(kbBlockRe.ReplaceAllString(string(data), ""))
 }

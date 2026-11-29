@@ -232,7 +232,7 @@ func TestDoctorHub(t *testing.T) {
 	if tr.Status != extract.StatusDisabled || tr.Capture != extract.CaptureDisabled {
 		t.Fatalf("manual transcripts: %+v", tr)
 	}
-	if p := r.problem("sessions are not captured", "capture is manual"); p == nil || !strings.HasPrefix(p.Fix, "kb install claude --capture full") {
+	if p := r.problem("Claude Code sessions in aiproxy are not captured", "no PreCompact or SessionEnd hook"); p == nil || !strings.HasPrefix(p.Fix, "kb install claude --capture full") {
 		t.Fatalf("manual problem: %+v\n%s", p, r.dump())
 	}
 	// A capture hook added back by hand while manual is recorded: sessions
