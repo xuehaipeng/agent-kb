@@ -86,6 +86,9 @@ type SyncHealth struct {
 	// LastFetch is when the remote-tracking refs were last updated ("" when
 	// that is not known: a fresh clone, or never fetched).
 	LastFetch string `json:"last_fetch,omitempty"`
+	// LocalUpstream: the local branch this branch tracks instead of a
+	// remote one (it shares nothing).
+	LocalUpstream string `json:"local_upstream,omitempty"`
 }
 
 // Sync reports how the knowledge is shared. It runs read-only git
@@ -105,7 +108,18 @@ func (s *Store) Sync() SyncHealth {
 		h.Uncommitted = len(strings.Split(out, "\n"))
 	}
 	h.Branch, _ = Git(top, "symbolic-ref", "--quiet", "--short", "HEAD")
-	h.Upstream, _ = Git(top, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+	// Only a remote-tracking branch of a configured remote shares anything:
+	// a branch can also track another local branch (remote ".").
+	if h.Branch != "" {
+		remote, _ := Git(top, "config", "--get", "branch."+h.Branch+".remote")
+		full, _ := Git(top, "rev-parse", "--symbolic-full-name", "@{upstream}")
+		if url, err := Git(top, "remote", "get-url", remote); err == nil && url != "" && strings.HasPrefix(full, "refs/remotes/") {
+			h.Remote = remote
+			h.Upstream = strings.TrimPrefix(full, "refs/remotes/")
+		} else if strings.HasPrefix(full, "refs/heads/") {
+			h.LocalUpstream = strings.TrimPrefix(full, "refs/heads/")
+		}
+	}
 	if h.Upstream == "" {
 		h.Mode = SyncLocalOnly
 		if remotes, err := Git(top, "remote"); err == nil && remotes != "" {
@@ -121,29 +135,30 @@ func (s *Store) Sync() SyncHealth {
 		return h
 	}
 	h.Mode = SyncGit
-	if h.Branch != "" {
-		h.Remote, _ = Git(top, "config", "--get", "branch."+h.Branch+".remote")
-	}
 	if out, err := Git(top, "rev-list", "--left-right", "--count", "@{upstream}...HEAD", "--", rel); err == nil {
 		if f := strings.Fields(out); len(f) == 2 {
 			h.Behind, _ = strconv.Atoi(f[0])
 			h.Ahead, _ = strconv.Atoi(f[1])
 		}
 	}
-	h.LastFetch = lastFetch(top, h.Upstream)
+	merge, _ := Git(top, "config", "--get", "branch."+h.Branch+".merge")
+	h.LastFetch = lastFetch(top, h.Remote, h.Upstream, strings.TrimPrefix(merge, "refs/heads/"))
 	return h
 }
 
-// lastFetch is when the remote-tracking refs last changed or were last
-// fetched: FETCH_HEAD is rewritten by every fetch, the ref's reflog moves
-// when the ref does (a clone writes no FETCH_HEAD).
-func lastFetch(top, upstream string) string {
+// lastFetch is when the upstream's remote was last fetched, or its
+// remote-tracking ref last moved (a clone writes no FETCH_HEAD). FETCH_HEAD
+// is rewritten by a fetch of any remote, so its time counts only when it
+// lists a fetch from the upstream's remote. The URL is compared here and
+// never reported.
+func lastFetch(top, remote, upstream, branch string) string {
 	var at time.Time
-	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil {
+	url, _ := Git(top, "remote", "get-url", remote)
+	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil && url != "" {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(top, p)
 		}
-		if st, err := os.Stat(p); err == nil {
+		if st, err := os.Stat(p); err == nil && fetchedFrom(p, url, branch) {
 			at = st.ModTime()
 		}
 	}
@@ -158,4 +173,34 @@ func lastFetch(top, upstream string) string {
 		return ""
 	}
 	return at.UTC().Format(time.RFC3339)
+}
+
+// fetchedFrom reports whether a FETCH_HEAD lists the upstream branch as
+// fetched from url (git writes "branch '<name>' of <url>"): a fetch of
+// another branch of the same remote did not update the upstream.
+func fetchedFrom(fetchHead, url, branch string) bool {
+	data, err := os.ReadFile(fetchHead)
+	if err != nil || branch == "" {
+		return false
+	}
+	want := "branch '" + branch + "' of " + fetchHeadURL(url)
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.HasSuffix(strings.TrimSpace(l), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchHeadURL is a remote URL as git writes it into FETCH_HEAD: without
+// credentials, trailing slashes or a trailing ".git".
+func fetchHeadURL(url string) string {
+	if i := strings.Index(url, "://"); i >= 0 {
+		rest := url[i+3:]
+		if at, slash := strings.Index(rest, "@"), strings.Index(rest, "/"); at >= 0 && (slash < 0 || at < slash) {
+			url = url[:i+3] + rest[at+1:]
+		}
+	}
+	url = strings.TrimRight(url, "/")
+	return strings.TrimSuffix(url, ".git")
 }

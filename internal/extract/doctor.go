@@ -2,11 +2,11 @@ package extract
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -38,6 +38,7 @@ const (
 	CaptureHook      = "hook"      // a kb hook reads it (Claude Code, full capture)
 	CaptureDisabled  = "disabled"  // a hook could, but is not installed here (manual capture)
 	CaptureScheduled = "scheduled" // no hook exists: only a scan reads it (run by hand or cron)
+	CaptureMixed     = "mixed"     // hooks capture the sessions of some repositories, not of others
 )
 
 // idleAfter: a transcript not written to for this long belongs to a session
@@ -74,9 +75,20 @@ type SourceHealth struct {
 	Derived     int `json:"derived,omitempty"`
 	Conflicts   int `json:"conflicts,omitempty"` // changed sources kb would not apply over an edited entry
 	Deleted     int `json:"deleted,omitempty"`   // sources gone whose entries still stand
+	// Ambiguous: notes that may be renamed copies of one another, so the
+	// scan imports or flags none of them. Deferred: deletions not checked,
+	// because the directory was not read completely.
+	Ambiguous int `json:"ambiguous,omitempty"`
+	Deferred  int `json:"deletions_deferred,omitempty"`
 	// OutOfScope: transcripts of sessions that ran outside this store's
 	// projects (or repository), which no scan routes here.
-	OutOfScope int      `json:"out_of_scope,omitempty"`
+	OutOfScope int `json:"out_of_scope,omitempty"`
+	// Unreadable: files or directories that could not be read, so what
+	// they hold is not known (not empty, not out of scope).
+	Unreadable         int      `json:"unreadable,omitempty"`
+	UnreadableExamples []string `json:"unreadable_examples,omitempty"`
+	// Locations: every root the source was found in, when there are several.
+	Locations  []string `json:"locations,omitempty"`
 	Examples   []string `json:"never_imported_examples,omitempty"`
 	LastImport string   `json:"last_import,omitempty"` // when content was last taken from it
 	Detail     string   `json:"detail,omitempty"`
@@ -88,16 +100,80 @@ type SourceHealth struct {
 	noRuns bool      // a hook reads it, and no background run was ever recorded
 	// blockedFix: what settles a blocked directory.
 	blockedFix string
+	// disabledUnread: unread files whose sessions got no capture hook, and
+	// where those sessions ran.
+	disabledUnread int
+	disabledWhere  []string
+	// Unread transcripts only a scan reads: subagents' own, and those of
+	// sessions whose hook feeds another knowledge base (where).
+	subagentUnread   int
+	otherStoreUnread int
+	otherStoreWhere  []string
+	// deletedEntries: entries whose imported note was deleted;
+	// deletedUnflagged of them are not recorded as deleted yet.
+	deletedEntries   []string
+	deletedUnflagged int
+}
+
+// unreadable records a path that could not be read.
+func (h *SourceHealth) unreadable(p string, err error) {
+	h.Unreadable++
+	if len(h.UnreadableExamples) < 3 {
+		h.UnreadableExamples = append(h.UnreadableExamples, displayPath(p)+": "+errText(err))
+	}
+}
+
+// errText is an error without the path it repeats.
+func errText(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }
 
 // SourceCheck is what a source diagnosis needs from elsewhere.
 type SourceCheck struct {
-	// ClaudeHooks: the kb hook events a Claude Code session started here
-	// gets (see install.Diagnose).
-	ClaudeHooks map[string]bool
+	// HooksAt: the kb hook events a Claude Code session started in a
+	// directory runs, after Claude Code's settings precedence
+	// (install.EffectiveClaudeHooks).
+	HooksAt func(dir string) map[string]bool
+	// Feeds reports whether a kb hook run in a directory uses this store:
+	// the store discovery selects there (a repository with its own bundle
+	// feeds that bundle instead).
+	Feeds func(dir string) bool
 	// Settings: extra Claude Code settings files, as for a memory scan.
 	Settings []string
 }
+
+// hookReader answers, per start directory, which kb hooks a session there
+// runs for this store: none when its hooks feed another store. Answers are
+// cached.
+type hookReader struct {
+	c    SourceCheck
+	seen map[string]map[string]bool
+}
+
+func (c SourceCheck) hooks() *hookReader {
+	return &hookReader{c: c, seen: map[string]map[string]bool{}}
+}
+
+// at is the kb hooks a session started in dir runs, whichever store they
+// feed.
+func (r *hookReader) at(dir string) map[string]bool {
+	if h, ok := r.seen[dir]; ok {
+		return h
+	}
+	h := map[string]bool{}
+	if r.c.HooksAt != nil {
+		h = r.c.HooksAt(dir)
+	}
+	r.seen[dir] = h
+	return h
+}
+
+// feeds reports whether a hook run in dir uses this store.
+func (r *hookReader) feeds(dir string) bool { return r.c.Feeds == nil || r.c.Feeds(dir) }
 
 // SourceDiagnosis is every source kb reads for this store.
 type SourceDiagnosis struct {
@@ -113,19 +189,13 @@ type SourceDiagnosis struct {
 // DiagnoseSources reports every source kb reads.
 func DiagnoseSources(s *kb.Store, c SourceCheck) SourceDiagnosis {
 	runs := BackgroundRuns(s)
-	transcriptCapture := CaptureDisabled
-	if c.ClaudeHooks["PreCompact"] || c.ClaudeHooks["SessionEnd"] {
-		transcriptCapture = CaptureHook
-	}
-	memoryCapture := CaptureDisabled
-	if c.ClaudeHooks["SessionEnd"] {
-		memoryCapture = CaptureHook
-	}
+	hooks := c.hooks()
+	scope := scopeOf(s)
 	var out []SourceHealth
-	out = append(out, transcriptSource(s, "claude-code", filepath.Join(claudeDir(), "projects"), "the Claude Code configuration directory (CLAUDE_CONFIG_DIR or ~/.claude)", transcriptCapture, runs["extract"]))
-	memory, elsewhere := claudeMemorySources(s, c, memoryCapture, runs["memory"])
+	out = append(out, transcriptSource(s, "claude-code", filepath.Join(claudeDir(), "projects"), "the Claude Code configuration directory (CLAUDE_CONFIG_DIR or ~/.claude)", scope.of, hooks, runs))
+	memory, elsewhere := claudeMemorySources(s, c, memoryCapture(s, hooks, scope.dirs()), runs["memory"])
 	out = append(out, memory...)
-	out = append(out, transcriptSource(s, "codex", filepath.Join(codexDir(), "sessions"), "the Codex home (CODEX_HOME or ~/.codex)", CaptureScheduled, BackgroundRun{}))
+	out = append(out, transcriptSource(s, "codex", filepath.Join(codexDir(), "sessions"), "the Codex home (CODEX_HOME or ~/.codex)", scope.of, nil, nil))
 	out = append(out, codexMemorySource(s))
 	out = append(out, modelMemorySource(s, "hermes", []string{filepath.Join(homeDir(), ".hermes", "memories")}, "~/.hermes/memories", MemorySources(s, "hermes")))
 	out = append(out, modelMemorySource(s, "antigravity", []string{filepath.Join(homeDir(), ".gemini", "antigravity", "knowledge")}, "~/.gemini/antigravity/knowledge", MemorySources(s, "antigravity")))
@@ -141,208 +211,368 @@ func DiagnoseSources(s *kb.Store, c SourceCheck) SourceDiagnosis {
 	}
 	if dirs > 0 {
 		d.Problems = append(d.Problems, kb.Problem{Area: "source", Subject: "claude-code memory",
-			Message: fmt.Sprintf("Claude Code's memory is not imported automatically (no SessionEnd hook here): %d file(s) never read and %d changed since kb read them, in %d director(ies)", never, changed, dirs),
+			Message: fmt.Sprintf("Claude Code's memory is not imported automatically (no SessionEnd hook runs a memory scan): %d file(s) never read and %d changed since kb read them, in %d director(ies)", never, changed, dirs),
 			Fix:     "kb install claude --capture full (or once: kb extract --scan claude-memory)"})
 	}
 	d.Sources = out
 	return d
 }
 
+// memoryCapture: a SessionEnd hook imports Claude Code's memory, every
+// directory of the store, whichever session ends. So it is captured when a
+// session started somewhere the store's sessions start gets that hook and
+// the hook feeds this store: the directories sessions of the store started
+// in (seen), its registered checkouts, the home directory (hub) or the
+// repository (repo bundle).
+func memoryCapture(s *kb.Store, hooks *hookReader, seen []string) string {
+	dirs := append([]string{}, seen...)
+	if s.Hub {
+		if home, err := os.UserHomeDir(); err == nil {
+			dirs = append(dirs, home)
+		}
+		dirs = append(dirs, sortedStrings(knownCheckouts(s))...)
+	} else if repo := repoOf(s); repo != "" {
+		dirs = append(dirs, repo)
+	}
+	for _, d := range dirs {
+		if hooks.at(d)["SessionEnd"] && hooks.feeds(d) {
+			return CaptureHook
+		}
+	}
+	return CaptureDisabled
+}
+
+func repoOf(s *kb.Store) string {
+	if top := s.GitTop(); top != "" {
+		return top
+	}
+	return s.CodeRoot
+}
+
 // --- transcripts ---
 
 // transcriptSource reports an agent's session transcripts: Claude Code's
-// per-project *.jsonl files, Codex's rollout-*.jsonl files. A session
-// belongs to this store when a scan would route it here.
-func transcriptSource(s *kb.Store, agent, root, by, capture string, last BackgroundRun) SourceHealth {
+// *.jsonl files (a subagent's included), Codex's rollout-*.jsonl files, as
+// a scan finds them. A session belongs to this store when a scan would
+// route it here. A Claude Code session is captured by the hooks it got:
+// those of the repository it ran in, not of the directory kb doctor runs
+// in. Codex has no hooks (hooks is nil).
+func transcriptSource(s *kb.Store, agent, root, by string, scope func(string) sessionScope, hooks *hookReader, runs map[string]BackgroundRun) SourceHealth {
 	adapter := "claude-transcript"
 	if agent == "codex" {
 		adapter = "codex-transcript"
 	}
-	h := SourceHealth{Agent: agent, Kind: "transcripts", Adapter: adapter, Location: root, DiscoveredBy: by, Capture: capture}
+	h := SourceHealth{Agent: agent, Kind: "transcripts", Adapter: adapter, Location: root, DiscoveredBy: by, Capture: CaptureScheduled}
+	if hooks != nil {
+		h.Capture = CaptureDisabled
+		if here, err := os.Getwd(); err == nil && captures(hooks.at(here)) && hooks.feeds(here) {
+			h.Capture = CaptureHook
+		}
+	}
 	if !isDir(root) {
 		h.Status = StatusAbsent
 		return h
 	}
-	var files []string
+	source := "claude"
 	if agent == "codex" {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && strings.HasPrefix(d.Name(), "rollout-") && strings.HasSuffix(d.Name(), ".jsonl") {
-				files = append(files, p)
-			}
-			return nil
-		})
-	} else {
-		// Session transcripts; a subagent's live in a directory of their own.
-		files, _ = filepath.Glob(filepath.Join(root, "*", "*.jsonl"))
+		source = "codex"
 	}
-	sort.Strings(files)
-	inScope := scopeOf(s)
+	files, unreadable := DiscoverTranscripts(source, root)
+	for p, err := range unreadable {
+		h.unreadable(p, err)
+	}
 	now := time.Now()
+	covered, disabled, scanOnly := 0, 0, 0
 	for _, f := range files {
 		info, err := os.Stat(f)
 		if err != nil {
+			h.unreadable(f, err)
 			continue
 		}
-		if tr, err := ReadMeta(f); err != nil || tr.CWD == "" || !inScope(tr.CWD) {
+		tr, err := ReadMeta(f)
+		if err != nil {
+			h.unreadable(f, err)
+			continue
+		}
+		where := scope(tr.CWD)
+		if tr.CWD == "" || !where.in {
 			h.OutOfScope++
 			continue
 		}
 		h.Files++
+		// Which hook, if any, reads this file. A capture hook reads the
+		// transcript of the session it runs in (transcript_path), so a
+		// subagent's own transcript is read by a scan only; and a hook in
+		// a repository with its own bundle feeds that bundle.
+		capture, why := CaptureScheduled, ""
+		if hooks != nil {
+			switch {
+			case isSubagentTranscript(root, f):
+				capture, why = CaptureScheduled, "subagent"
+			case !captures(hooks.at(tr.CWD)):
+				capture = CaptureDisabled
+			case !hooks.feeds(tr.CWD):
+				capture, why = CaptureScheduled, "another knowledge base"
+			default:
+				capture = CaptureHook
+			}
+			switch capture {
+			case CaptureHook:
+				covered++
+			case CaptureDisabled:
+				disabled++
+			default:
+				scanOnly++
+			}
+		}
 		abs, _ := filepath.Abs(f)
 		st := loadState(s, abs)
+		// Where extraction resumes: a file now shorter than the recorded
+		// offset was rewritten, and is read again from its start.
+		unread := ReadFrom(st.Offset, info.Size()) < info.Size()
 		switch {
 		case st.Updated == "":
 			h.NeverImported++
 			h.example(f)
 			h.older(info.ModTime())
-			if now.Sub(info.ModTime()) > idleAfter {
+			if capture == CaptureHook && now.Sub(info.ModTime()) > idleAfter {
 				h.idle++
 			}
 		default:
 			h.Imported++
 			h.latest(st.Updated)
-			if st.Offset < info.Size() {
+			if unread {
 				h.Changed++
 				h.older(info.ModTime())
 			}
 		}
+		if st.Updated == "" || unread {
+			switch {
+			case hooks != nil && capture == CaptureDisabled:
+				h.disabledUnread++
+				h.disabledWhere = appendOnce(h.disabledWhere, where.name)
+			case hooks != nil && why == "subagent":
+				h.subagentUnread++
+			case hooks != nil && why != "":
+				h.otherStoreUnread++
+				h.otherStoreWhere = appendOnce(h.otherStoreWhere, where.name)
+			}
+		}
 	}
-	if last.Failed {
-		h.Status = StatusFailed
-		h.Detail = fmt.Sprintf("the last background extraction (%s, %s, %s) failed: %s", last.Event, last.File, last.At, last.Error)
+	switch {
+	case covered > 0 && disabled+scanOnly > 0:
+		h.Capture = CaptureMixed
+	case covered > 0:
+		h.Capture = CaptureHook
+	case disabled > 0 && scanOnly == 0:
+		h.Capture = CaptureDisabled
+	case disabled+scanOnly > 0:
+		h.Capture = CaptureScheduled // only a scan reads them all
 	}
-	h.noRuns = capture == CaptureHook && last.Label == ""
+	var failures []string
+	if last := runs["extract"]; last.Failed {
+		failures = append(failures, fmt.Sprintf("the last background extraction (%s, %s, %s) failed: %s", last.Event, last.File, last.At, last.Error))
+	}
+	// A compaction summary that could not be extracted stands for nothing:
+	// its part of the transcript is read from the transcript instead.
+	if last := runs["summary"]; last.Failed {
+		f := fmt.Sprintf("the last compaction-summary extraction (%s, %s, %s) failed: %s", last.Event, last.File, last.At, last.Error)
+		// The summary stood for the transcript up to the compaction; once
+		// the transcript itself is read past that point, nothing is lost.
+		switch {
+		case last.Path == "" || last.Upto <= 0:
+			f += "; which transcript range it stood for was not recorded"
+		case loadState(s, last.Path).Offset >= last.Upto:
+			f += "; the transcript has been read past the compaction since"
+		default:
+			f += fmt.Sprintf("; the transcript it stood for still awaits capture up to byte %d (%s)", last.Upto, displayPath(last.Path))
+		}
+		failures = append(failures, f)
+	}
+	if len(failures) > 0 {
+		h.Status, h.Detail = StatusFailed, strings.Join(failures, "; ")
+	}
+	h.noRuns = h.Capture != CaptureDisabled && hooks != nil && runs["extract"].Label == ""
 	return h
 }
 
-// scopeOf decides whether a session that ran in dir belongs to this store:
-// in a hub, when it ran in a project's repository; in a repo bundle, when
-// it ran inside the repository.
-func scopeOf(s *kb.Store) func(dir string) bool {
-	seen := map[string]bool{}
-	repo := s.GitTop()
-	if repo == "" {
-		repo = s.CodeRoot
+// isSubagentTranscript reports whether a transcript is a subagent's own
+// (Claude Code keeps it in a subagents/ directory of its session).
+func isSubagentTranscript(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
 	}
-	return func(dir string) bool {
-		if v, ok := seen[dir]; ok {
-			return v
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Dir(rel)), "/") {
+		if part == "subagents" {
+			return true
 		}
-		var in bool
-		if s.Hub {
-			in = s.ForDir(dir).Project != ""
-		} else {
-			in = repo != "" && within(repo, dir)
-		}
-		seen[dir] = in
-		return in
 	}
+	return false
+}
+
+// captures reports whether a set of kb hooks captures transcripts.
+func captures(hooks map[string]bool) bool { return hooks["PreCompact"] || hooks["SessionEnd"] }
+
+func appendOnce(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+// sessionScope is where a session ran, as far as this store is concerned.
+type sessionScope struct {
+	in    bool      // a scan would route it to this store
+	repo  string    // the repository it ran in ("" outside any)
+	name  string    // its project (hub), or "this repository"
+	store *kb.Store // the store a scan reads it into
+}
+
+// scoper decides whether a session that ran in a directory belongs to this
+// store: in a hub, when it ran in a project's repository; in a repo bundle,
+// when it ran inside the repository. It remembers what it decided.
+type scoper struct {
+	s    *kb.Store
+	seen map[string]sessionScope
+}
+
+func scopeOf(s *kb.Store) *scoper { return &scoper{s: s, seen: map[string]sessionScope{}} }
+
+func (sc *scoper) of(dir string) sessionScope {
+	if v, ok := sc.seen[dir]; ok {
+		return v
+	}
+	var v sessionScope
+	switch {
+	case dir == "":
+	case sc.s.Hub:
+		t := sc.s.ForDir(dir)
+		v = sessionScope{in: t.Project != "", repo: t.CodeRoot, name: t.Project, store: t}
+	default:
+		repo := repoOf(sc.s)
+		v = sessionScope{in: repo != "" && within(repo, dir), repo: repo, name: "this repository", store: sc.s}
+	}
+	sc.seen[dir] = v
+	return v
+}
+
+// dirs lists the directories the store's sessions seen so far started in.
+func (sc *scoper) dirs() []string {
+	set := map[string]bool{}
+	for dir, v := range sc.seen {
+		if v.in {
+			set[dir] = true
+		}
+	}
+	return sortedStrings(set)
 }
 
 // --- Claude Code memory ---
 
 func claudeMemorySources(s *kb.Store, c SourceCheck, capture string, last BackgroundRun) (out []SourceHealth, elsewhere int) {
-	roots := ClaudeMemoryRoots(s, ImportOptions{Settings: c.Settings})
-	l, lerr := loadLedger(s)
-	for _, root := range roots {
+	// What a scan would do now, decided by the scan itself.
+	plan := PlanClaudeMemory(s, ImportOptions{Settings: c.Settings})
+	if plan.Err != nil {
+		return []SourceHealth{{Agent: "claude-code", Kind: "memory", Adapter: AdapterClaudeMemory, Location: ledgerPath(s), DiscoveredBy: "the import ledger",
+			Capture: capture, Status: StatusFailed, Detail: "the import ledger cannot be read: " + plan.Err.Error()}}, 0
+	}
+	for _, rp := range plan.Roots {
+		root := rp.Root
 		if !root.Mapped && !concerns(s, root) {
 			elsewhere++
 			continue
 		}
-		h := SourceHealth{Agent: "claude-code", Kind: "memory", Adapter: AdapterClaudeMemory, Location: root.Dir, DiscoveredBy: root.Kind, Ownership: root.Why, Capture: capture}
+		h := SourceHealth{Agent: "claude-code", Kind: "memory", Adapter: AdapterClaudeMemory, Location: root.Dir, DiscoveredBy: root.Kind, Ownership: root.Why, Capture: capture, LastImport: rp.LastImport}
 		if root.Mapped {
 			h.Project = root.Project
 		}
-		entries, err := os.ReadDir(root.Dir)
-		if err != nil {
-			h.Status, h.Detail = StatusFailed, "the directory cannot be read: "+err.Error()
-			out = append(out, h)
-			continue
+		if rp.Gone || rp.Unchecked != "" {
+			h.DiscoveredBy, h.Ownership = "the import ledger (imported before)", ""
 		}
-		keyDir := kb.RealPath(root.Dir)
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-				continue
-			}
-			p := filepath.Join(root.Dir, e.Name())
-			data, err := os.ReadFile(p)
-			info, serr := os.Stat(p)
-			if err != nil || serr != nil {
-				h.Status, h.Detail = StatusFailed, e.Name()+" cannot be read"
-				continue
-			}
-			if len(data) > maxImportBytes {
-				data = data[:maxImportBytes]
-			}
-			var tracked *ledgerEntry
-			if l != nil {
-				tracked = l.Sources[filepath.Join(keyDir, e.Name())]
-			}
-			// What the adapter leaves out on purpose: an index that only
-			// links to topic files, notes about the user, empty topics.
-			// Not a topic that became one of those after it was imported:
-			// its entry stays, and the scan flags a conflict for it.
-			if e.Name() == "MEMORY.md" {
-				if _, rest := splitIndex(string(data), root.Dir); len([]rune(rest)) < minImportContentLen {
-					continue
-				}
-			} else if t, err := parseTopic(data); err == nil && (t.Type == "user" || t.Body == "") && (tracked == nil || !entryAlive(s, tracked.Entry)) {
-				continue
-			}
-			h.Files++
-			switch st := loadState(s, p); {
-			case tracked != nil:
-				h.Imported++
-				h.latest(tracked.Updated)
-				if tracked.Hash != contentHash(data) {
-					h.Changed++
-					h.older(info.ModTime())
-				}
-				if tracked.Conflict != "" {
-					h.Conflicts++
-				}
-			case st.Hash != "": // imported through the model, which keeps a hash of its own
-				h.Imported++
-				h.latest(st.Updated)
-				if modifiedSince(info.ModTime(), st.Updated) {
-					h.Changed++
-					h.older(info.ModTime())
-				}
-			default:
-				h.NeverImported++
-				h.example(p)
-				h.older(info.ModTime())
-			}
-		}
-		if l != nil {
-			for _, e := range l.Sources {
-				if e.Adapter == AdapterClaudeMemory && e.Root == keyDir && e.Missing != "" {
-					h.Deleted++
-				}
-			}
+		for _, f := range rp.Files {
+			h.planned(f)
 		}
 		switch {
-		case h.Status == StatusFailed:
-		case lerr != nil:
-			h.Status, h.Detail = StatusFailed, "the import ledger cannot be read: "+lerr.Error()
+		case rp.Unchecked != "":
+			h.Status, h.Detail = StatusFailed, "imported before, and it cannot be checked now: "+rp.Unchecked
+		case rp.Elsewhere != "":
+			then, now := projectOr(s, rp.Elsewhere), projectOr(s, root.Project)
+			h.Status = StatusBlocked
+			h.Detail = fmt.Sprintf("%d of its files were imported into %s, and the directory now belongs to %s: scans skip it until that is settled", len(rp.ElsewhereEntries), then, now)
+			h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory --accept-conflicts (imports it into %s; the entries in %s stay), or map it back: kb extract --map-root %s=%s", now, then, displayPath(root.Dir), then)
+		case rp.Skipped != "":
+			// The scan does not open it; what it holds is counted here.
+			if n := markdownFiles(root.Dir); n > 0 {
+				h.Files, h.Status = n, StatusUnresolved
+			}
 		case last.Failed && last.mentions(root.Dir):
 			h.Status, h.Detail = StatusFailed, fmt.Sprintf("the last background memory scan (%s) failed: %s", last.At, firstLineOf(last, root.Dir))
-		case !root.Mapped && h.Files > 0:
-			h.Status = StatusUnresolved
-		case root.Mapped && l != nil:
-			// A directory whose files went to another project before (its
-			// mapping, or what establishes its owner, changed) is skipped
-			// by every scan until someone says what happens to them.
-			if was, entries := importedElsewhere(l, root); len(entries) > 0 {
-				then, now := projectOr(s, was), projectOr(s, root.Project)
-				h.Status = StatusBlocked
-				h.Detail = fmt.Sprintf("%d of its files were imported into %s, and the directory now belongs to %s: scans skip it until that is settled", len(entries), then, now)
-				h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory --accept-conflicts (imports it into %s; the entries in %s stay), or map it back: kb extract --map-root %s=%s", now, then, displayPath(root.Dir), then)
-			}
+		case rp.Gone:
+			h.Detail = "the directory is gone"
+		}
+		if h.Deferred > 0 && h.Detail == "" {
+			h.Detail = fmt.Sprintf("%d deletion(s) not checked: the directory was not read completely", h.Deferred)
 		}
 		out = append(out, h)
 	}
 	return out, elsewhere
+}
+
+// planned counts one decision of a scan plan.
+func (h *SourceHealth) planned(f FilePlan) {
+	switch f.Decision {
+	case PlanSkip:
+	case PlanUnchanged:
+		h.Files++
+		h.Imported++
+	case PlanImport:
+		h.Files++
+		h.NeverImported++
+		h.example(f.Path)
+	case PlanUpdate, PlanRename:
+		h.Files++
+		h.Imported++
+		h.Changed++
+	case PlanConflict:
+		h.Files++
+		h.Imported++
+		h.Conflicts++
+	case PlanFallback:
+		h.Files++
+		switch f.Fallback {
+		case FileUnchanged:
+			h.Imported++
+		case FileChanged:
+			h.Imported++
+			h.Changed++
+		case FileTooLarge:
+			h.TooLarge++
+		default:
+			h.NeverImported++
+			h.example(f.Path)
+		}
+	case PlanAmbiguous:
+		h.Ambiguous++
+	case PlanError:
+		h.unreadable(f.Path, errors.New("could not be read"))
+	case PlanDeleted, PlanDeletedFlagged:
+		h.Deleted++
+		h.deletedEntries = append(h.deletedEntries, f.Entry)
+		if f.Decision == PlanDeleted {
+			h.deletedUnflagged++
+		}
+	case PlanDeferred:
+		h.Deferred++
+	}
+}
+
+// markdownFiles counts the notes a directory holds.
+func markdownFiles(dir string) int {
+	files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
+	return len(files)
 }
 
 // concerns reports whether a memory directory without an established
@@ -378,37 +608,35 @@ func concerns(s *kb.Store, root MemoryRoot) bool {
 	return false
 }
 
-// modifiedSince reports whether a file changed after an import recorded at
-// at. The model import keeps its own content hash; its time is enough to
-// tell an unchanged file from one written since.
-func modifiedSince(mtime time.Time, at string) bool {
-	t, err := time.Parse(time.RFC3339, at)
-	return err != nil || mtime.Truncate(time.Second).After(t)
-}
-
 // --- memory read through the model (Hermes, Antigravity, older Codex) ---
 
 // modelMemorySource reports the memory files of an agent without a typed
 // format, read whole through the model, and any other Markdown under the
 // same roots that no adapter reads.
 func modelMemorySource(s *kb.Store, agent string, roots []string, by string, srcs []FileSource) SourceHealth {
-	h := SourceHealth{Agent: agent, Kind: "memory", Adapter: "model-import", Location: roots[0], DiscoveredBy: by, Capture: CaptureScheduled, Project: globalOrCurrent(s)}
+	h := SourceHealth{Agent: agent, Kind: "memory", Adapter: "model-import", DiscoveredBy: by, Capture: CaptureScheduled, Project: globalOrCurrent(s)}
+	h.locate(roots)
 	if !anyDir(roots) {
 		h.Status = StatusAbsent
 		return h
 	}
 	read := map[string]bool{}
 	for _, src := range srcs {
-		data, err := os.ReadFile(src.Path)
-		info, serr := os.Stat(src.Path)
-		if err != nil || serr != nil {
+		read[kb.RealPath(src.Path)] = true
+		info, err := os.Stat(src.Path)
+		if err != nil {
+			h.unreadable(src.Path, err)
 			continue
 		}
-		read[kb.RealPath(src.Path)] = true
+		// What an import reads and the hash it records: the whole
+		// content. One too large to send is not imported at all and stays
+		// pending.
+		content, hash, err := sourceContent(src)
+		if err != nil {
+			h.unreadable(src.Path, err)
+			continue
+		}
 		h.Files++
-		// What an import records: the hash of the whole content. One too
-		// large to send is not imported at all and stays pending.
-		content := importContent(data)
 		if len(content) > maxImportBytes {
 			h.TooLarge++
 		}
@@ -422,7 +650,7 @@ func modelMemorySource(s *kb.Store, agent string, roots []string, by string, src
 		default:
 			h.Imported++
 			h.latest(st.Updated)
-			if st.Hash != importHash(content, src.Applies) {
+			if st.Hash != hash {
 				h.Changed++
 				h.older(info.ModTime())
 			}
@@ -447,23 +675,25 @@ func codexMemorySource(s *kb.Store) SourceHealth {
 	if files == 0 {
 		return modelMemorySource(s, "codex", roots, by, globFiles(filepath.Join(home, codexStoreV1, "*.md"), codexAgent, globalOrCurrent(s)))
 	}
-	h := SourceHealth{Agent: "codex", Kind: "memory", Adapter: "codex-session-summary", Location: roots[0], DiscoveredBy: by, Capture: CaptureScheduled}
+	h := SourceHealth{Agent: "codex", Kind: "memory", Adapter: "codex-session-summary", DiscoveredBy: by, Capture: CaptureScheduled}
+	h.locate(roots)
 	read := map[string]bool{}
 	bySession := map[string][]codexSummary{}
 	for _, sum := range sums {
 		read[kb.RealPath(sum.Path)] = true // a copy in the other store is read once, with its session
 		bySession[sum.Thread] = append(bySession[sum.Thread], sum)
 	}
-	inScope := scopeOf(s)
+	inScope := scopeOf(s).of
 	for _, thread := range sortedStrings(bySession) {
 		st := loadState(s, codexSessionKey(thread))
 		pick := pickCopy(bySession[thread], st.Hash)
-		if !inScope(pick.CWD) {
+		if !inScope(pick.CWD).in {
 			h.OutOfScope++ // ran outside any project here: never taken as global
 			continue
 		}
 		info, err := os.Stat(pick.Path)
 		if err != nil {
+			h.unreadable(pick.Path, err)
 			continue
 		}
 		h.Files++
@@ -508,6 +738,24 @@ func codexMemorySource(s *kb.Store) SourceHealth {
 	}
 	h.Detail = joinNotes(append(notes, unread, tooLargeNote(h.TooLarge))...)
 	return h
+}
+
+// locate sets where a source was found: the first of its roots that
+// exists (the first root when none does), and all of them when several do.
+func (h *SourceHealth) locate(roots []string) {
+	h.Location = roots[0]
+	var there []string
+	for _, r := range roots {
+		if isDir(r) {
+			there = append(there, r)
+		}
+	}
+	if len(there) > 0 {
+		h.Location = there[0]
+	}
+	if len(there) > 1 {
+		h.Locations = there
+	}
 }
 
 // unreadMarkdown counts the Markdown files under roots that nothing reads:
@@ -596,17 +844,25 @@ func (h *SourceHealth) days() int {
 // finish settles a source's status and the problems it amounts to.
 func finish(h *SourceHealth) {
 	unread := h.NeverImported + h.Changed
+	off := h.disabledUnread // unread files no hook will read
+	if off == 0 && h.Capture == CaptureDisabled {
+		off = unread
+	}
+	hooked := h.Capture == CaptureHook || h.Capture == CaptureMixed
 	switch {
-	case h.Status != "": // failed, unresolved or absent: settled while reading
-	case h.Files == 0 && h.Unsupported == 0:
+	case h.Status != "": // failed, unresolved, blocked or absent: settled while reading
+	case h.Unreadable > 0:
+		// What cannot be read is not known to be empty or read.
+		h.Status, h.Detail = StatusFailed, fmt.Sprintf("%d path(s) here cannot be read (%s)", h.Unreadable, strings.Join(h.UnreadableExamples, "; "))
+	case h.Files == 0 && h.Unsupported == 0 && h.Deleted == 0:
 		h.Status = StatusEmpty
-	case h.Capture == CaptureDisabled && unread > 0:
+	case off > 0:
 		h.Status = StatusDisabled
 	case h.Unsupported > 0 || h.TooLarge > 0:
 		h.Status = StatusUnsupported
-	case h.Imported == 0:
+	case h.Imported == 0 && h.Files > 0:
 		h.Status = StatusNeverScanned
-	case unread > 0:
+	case unread+h.Deleted > 0:
 		h.Status = StatusPending
 	default:
 		h.Status = StatusUpToDate
@@ -618,7 +874,11 @@ func finish(h *SourceHealth) {
 	}
 	switch h.Status {
 	case StatusFailed:
-		add(h.Detail, "run '"+scan+"' to see the error")
+		if h.Unreadable > 0 {
+			add(h.Detail, "make them readable (chmod u+r for a file, u+rx for a directory), then "+scan)
+		} else {
+			add(h.Detail, "run '"+scan+"' to see the error")
+		}
 	case StatusUnresolved:
 		why := h.Ownership
 		// The reason often ends with the remedy the fix line gives.
@@ -630,7 +890,13 @@ func finish(h *SourceHealth) {
 		add(fmt.Sprintf("%d file(s) not imported: %s", h.Files, why), "kb extract --map-root "+displayPath(h.Location)+"=<project>")
 	case StatusDisabled:
 		if h.Kind == "transcripts" { // memory directories: one problem for all, see DiagnoseSources
-			add(fmt.Sprintf("Claude Code sessions are not captured: capture is manual here, and %s", unreadText(h)), "kb install claude --capture full (or once: "+scan+")")
+			where := "here"
+			if names := h.disabledWhere; len(names) > 5 {
+				where = fmt.Sprintf("in %s and %d other project(s)", strings.Join(names[:5], ", "), len(names)-5)
+			} else if len(names) > 0 {
+				where = "in " + strings.Join(names, ", ")
+			}
+			add(fmt.Sprintf("Claude Code sessions %s are not captured (they get no PreCompact or SessionEnd hook): %d of their transcript(s) not read", where, off), "kb install claude --capture full (or once: "+scan+")")
 		}
 	case StatusBlocked:
 		add(h.Detail, h.blockedFix)
@@ -646,23 +912,48 @@ func finish(h *SourceHealth) {
 		}
 	case StatusNeverScanned:
 		switch {
-		case h.Capture == CaptureHook && h.Kind == "transcripts" && h.idle == 0:
+		case hooked && h.Kind == "transcripts" && h.idle == 0:
 			// Hooks are installed and every session is still recent: the
 			// first one to end or compact will be read.
-		case h.Capture == CaptureHook && h.noRuns:
+		case hooked && h.noRuns:
 			add(fmt.Sprintf("kb's hooks are installed, but %s and no background extraction was ever recorded: check that 'kb' is on the PATH Claude Code runs hooks with", unreadText(h)), scan)
-		case h.Capture == CaptureHook:
+		case hooked:
 			add(fmt.Sprintf("kb's hooks are installed, but %s", unreadText(h)), scan)
+		case h.Adapter == "claude-transcript": // what no hook reads is reported below
 		default:
 			add(fmt.Sprintf("never scanned: %s", unreadText(h)), scan+" (schedule it: no hook reads this source)")
 		}
 	case StatusPending:
 		switch {
-		case h.Capture == CaptureScheduled:
+		case h.Capture == CaptureScheduled && h.Adapter != "claude-transcript":
 			add(unreadText(h), scan+" (schedule it: no hook reads this source)")
 		case h.Kind == "transcripts" && h.idle > 0:
 			add(fmt.Sprintf("%d ended session(s) were never read (older than the hooks, or their extraction failed)", h.idle), scan)
 		}
+	}
+	if n := h.subagentUnread + h.otherStoreUnread; n > 0 {
+		var why []string
+		if h.subagentUnread > 0 {
+			why = append(why, fmt.Sprintf("%d are subagents' own transcripts, which a session's hooks do not read", h.subagentUnread))
+		}
+		if h.otherStoreUnread > 0 {
+			why = append(why, fmt.Sprintf("%d are from sessions in %s, whose hooks feed another knowledge base (the repository's own bundle)", h.otherStoreUnread, strings.Join(h.otherStoreWhere, ", ")))
+		}
+		add(fmt.Sprintf("%d transcript(s) not read that only a scan reads: %s", n, strings.Join(why, "; ")), scan+" (schedule it)")
+	}
+	if h.Deleted > 0 {
+		id := h.deletedEntries[0]
+		fix := fmt.Sprintf("for each: if it still holds, kb verify %s --confirm -e \"...\"; if not, kb deprecate %s -m \"...\"", id, id)
+		if h.deletedUnflagged > 0 {
+			// A check made before the scan records the deletion does not
+			// count as one made after it: the scan would ask again.
+			fix = "kb extract --scan claude-memory first (it records the deletion), then " + fix
+		}
+		add(fmt.Sprintf("%d imported note(s) were deleted, but their entries still stand: %s", h.Deleted, strings.Join(h.deletedEntries, ", ")), fix)
+	}
+	if h.Ambiguous > 0 {
+		add(fmt.Sprintf("%d note(s) may be renamed copies of one another, so the scan imports and flags none of them", h.Ambiguous),
+			"kb extract --scan claude-memory (lists them); keep one file per note, or deprecate the entry")
 	}
 	if h.Conflicts > 0 {
 		add(fmt.Sprintf("%d source(s) in conflict: they changed in a way kb would not apply over their entry (the entry was edited, or the source is no longer one note), so the entry was left as it is", h.Conflicts), "kb extract --scan claude-memory (lists them); after merging by hand: kb extract --scan claude-memory --accept-conflicts")
@@ -725,6 +1016,10 @@ type BackgroundRun struct {
 	// Errors: every error a memory scan reported, one per directory or file
 	// (a scan reports them and goes on, so it still exits 0).
 	Errors []string `json:"errors,omitempty"`
+	// Path: the transcript the job read, as it named it. Upto: for a
+	// compaction summary, how far into it the summary stood for.
+	Path string `json:"path,omitempty"`
+	Upto int64  `json:"upto,omitempty"`
 }
 
 func backgroundPath(s *kb.Store, label string) string {

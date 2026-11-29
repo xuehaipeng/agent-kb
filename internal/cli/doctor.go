@@ -62,19 +62,20 @@ func (a *App) cmdDoctor(args []string) error {
 func diagnose(s *kb.Store) *doctorReport {
 	r := &doctorReport{Version: doctorVersion, Store: s.Info(), Sync: syncReport{SyncHealth: s.Sync()}}
 	r.Agents = install.Diagnose(s)
-	hooks := map[string]bool{}
-	for _, ag := range r.Agents {
-		if ag.Agent == "claude-code" {
-			for _, h := range ag.Hooks {
-				hooks[h] = true
-			}
-		}
-	}
 	runs := extract.BackgroundRuns(s)
 	if run, ok := runs["sync"]; ok {
 		r.Sync.LastBackgroundSync = &run
 	}
-	sr := extract.DiagnoseSources(s, extract.SourceCheck{ClaudeHooks: hooks})
+	// A session is captured by the hooks of the directory it started in,
+	// when they feed this store: a kb hook run there uses the store that
+	// discovery selects there.
+	sr := extract.DiagnoseSources(s, extract.SourceCheck{
+		HooksAt: func(dir string) map[string]bool { return install.EffectiveClaudeHooks(dir).Hooks },
+		Feeds: func(dir string) bool {
+			t, err := kb.DiscoverReadOnlyAt("", dir)
+			return err == nil && kb.RealPath(t.Dir) == kb.RealPath(s.Dir)
+		},
+	})
 	r.Sources, r.SourcesElsewhere = sr.Sources, sr.Elsewhere
 
 	r.Problems = append(r.Problems, storeProblems(r)...)
@@ -122,13 +123,25 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		add("not in a git repository: nothing here is versioned or shared, and changes made where it was copied from never arrive",
 			"git -C "+displayDir(s.Dir)+" init && git -C "+displayDir(s.Dir)+" remote add origin <url> && kb sync")
 	case kb.SyncLocalOnly:
-		add("no git remote: the knowledge stays on this machine (it is not synchronized anywhere)", "git -C "+displayDir(top)+" remote add origin <url> && kb sync")
+		fix := "git -C " + displayDir(top) + " remote add origin <url> && kb sync"
+		if h.LocalUpstream != "" {
+			// kb sync follows the branch's upstream, here a local branch:
+			// it would push nothing to the new remote.
+			fix = fmt.Sprintf("git -C %s remote add origin <url> && git -C %s push -u origin %s", displayDir(top), displayDir(top), branchOr(h.Branch))
+		}
+		add("no git remote: the knowledge stays on this machine (it is not synchronized anywhere)", fix)
 	case kb.SyncNoUpstream:
 		branch := h.Branch
 		if branch == "" {
 			branch = "HEAD"
 		}
-		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), "kb sync (pushes and sets the upstream)")
+		// kb sync sets the upstream only on a remote named origin, and only
+		// when the branch tracks nothing (a local branch counts).
+		fix := "kb sync (pushes and sets the upstream)"
+		if h.Remote != "origin" || h.LocalUpstream != "" {
+			fix = fmt.Sprintf("git -C %s push -u %s %s (kb sync then keeps it in step)", displayDir(top), h.Remote, branch)
+		}
+		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), fix)
 	case kb.SyncGit:
 		asOf := "never fetched"
 		if h.LastFetch != "" {
@@ -142,6 +155,10 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		}
 		if t, err := time.Parse(time.RFC3339, h.LastFetch); err == nil && time.Since(t) > 7*24*time.Hour {
 			add(fmt.Sprintf("%s was last fetched %d day(s) ago, so what the remote holds is not known here (kb doctor does not fetch)", h.Upstream, int(time.Since(t).Hours()/24)), "kb sync")
+		} else if h.LastFetch == "" {
+			// FETCH_HEAD is from another remote and the ref's history is
+			// gone: say so rather than take the other fetch for this one.
+			add(fmt.Sprintf("when %s was last fetched is not known, so what the remote holds is not known here (kb doctor does not fetch)", h.Upstream), "kb sync")
 		}
 	}
 	if h.Uncommitted > 0 && h.Mode != kb.SyncSnapshot {
@@ -346,4 +363,11 @@ func displayDir(p string) string {
 		}
 	}
 	return p
+}
+
+func branchOr(b string) string {
+	if b == "" {
+		return "HEAD"
+	}
+	return b
 }

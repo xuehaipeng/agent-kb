@@ -232,7 +232,7 @@ func TestDoctorHub(t *testing.T) {
 	if tr.Status != extract.StatusDisabled || tr.Capture != extract.CaptureDisabled {
 		t.Fatalf("manual transcripts: %+v", tr)
 	}
-	if p := r.problem("sessions are not captured", "capture is manual"); p == nil || !strings.HasPrefix(p.Fix, "kb install claude --capture full") {
+	if p := r.problem("Claude Code sessions in aiproxy are not captured", "no PreCompact or SessionEnd hook"); p == nil || !strings.HasPrefix(p.Fix, "kb install claude --capture full") {
 		t.Fatalf("manual problem: %+v\n%s", p, r.dump())
 	}
 	// A capture hook added back by hand while manual is recorded: sessions
@@ -696,7 +696,8 @@ func TestDoctorClaudeMemoryHeldBack(t *testing.T) {
 	// The topic is now a note about the user: its entry stays, so it is
 	// not left out of the count like a user memory that was never shared.
 	os.WriteFile(topic, []byte("---\nname: deploy\ndescription: The user deploys on Tuesdays\ntype: user\n---\n\nThe user deploys every Tuesday.\n"), 0o644)
-	if m := source(doctorJSON(t)); m.Files != 1 || m.Changed != 1 || m.Status == extract.StatusEmpty {
+	// What the scan will decide for it, before it runs: a conflict.
+	if m := source(doctorJSON(t)); m.Files != 1 || m.Conflicts != 1 || m.Status == extract.StatusEmpty {
 		t.Fatalf("tracked topic turned private, before the scan: %+v", m)
 	}
 	must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model")

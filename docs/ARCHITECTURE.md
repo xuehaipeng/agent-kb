@@ -948,16 +948,62 @@ answers it in one report.
   replaces atomically are read as they are. Nothing is fetched: ahead and
   behind count commits touching the knowledge directory between local refs,
   as of the last fetch, whose time is reported. No model runs.
-- **What is there, not what was recorded.** A Claude Code session's kb hooks
-  come from every settings file it reads here (user, project, local). The
-  install record says what should be there, and differences are reported
-  both ways: a recorded hook removed by hand, and a capture hook present
-  although manual capture was recorded. Capture mode follows the hooks:
-  `full` (PreCompact and SessionEnd), `partial`, `manual`. The other agents
-  are always manual, because kb installs no hooks for them.
+- **Doctor asks the code that does the work.** Two earlier review rounds
+  kept finding doctor's own copies of import and scan rules drifting from
+  the real ones. So the Claude memory scan has a plan mode
+  (`PlanClaudeMemory`): the same scan, file by file, with nothing written,
+  no model called and no lock taken. It records each decision:
+  - unchanged, import, update;
+  - a one-to-one rename;
+  - the model path, with `ImportFile`'s own first decision (`planFile`);
+  - skipped on purpose;
+  - conflict, ambiguous;
+  - deleted, recorded or not yet;
+  - deletion check deferred because the directory was not read completely.
+
+  Doctor reports those decisions. Transcripts are found and routed by the
+  code the scan uses (`DiscoverTranscripts`, the scoper), and extraction's
+  resume rule is shared (`ReadFrom`).
+- **What runs, not what was recorded.** A Claude Code session's kb hooks
+  come from the settings files it reads, found from its start directory as
+  Claude Code's settings documentation describes:
+  - the shared `.claude/settings.json` from the start directory only (no
+    search of parent directories);
+  - `.claude/settings.local.json` at the repository root, or the main
+    checkout's root in a linked worktree, with an older local file left in
+    the start directory read below it;
+  - the local file stays in the start directory outside a git repository,
+    when the root is the home directory, on Windows, or when the root, its
+    `.git` or its `.claude` is not the user's own;
+  - user settings, managed settings, and the `managed-settings.d/` drop-ins
+    (`*.json`, hidden files ignored, merged in alphabetical order).
+
+  Then Claude Code's precedence applies:
+  - hooks merge across levels;
+  - `disableAllHooks` takes the value of the highest-precedence file that
+    sets it (a project's `false` overrides a user's `true`);
+  - set below managed settings it cannot turn off managed hooks;
+  - managed `allowManagedHooksOnly` turns off every other hook.
+
+  Settings no file holds (an MDM profile, the Windows registry,
+  server-managed settings, `--settings`) are not seen. When configured kb
+  hooks are turned off, the warning names what those hooks would have done,
+  not more (a managed SessionEnd still captures under a user-level
+  `disableAllHooks`).
+
+  A consequence for `kb install claude --repo`: it writes the hooks to the
+  repository root's `.claude/settings.json`, so a session started in a
+  subdirectory does not get them. Doctor shows this when run from that
+  subdirectory. The installer is unchanged. The install record
+  says what should be there, and differences are reported both ways: a
+  recorded hook removed by hand, and a capture hook present although manual
+  capture was recorded. Capture mode follows the hooks that run: `full`
+  (PreCompact and SessionEnd), `partial`, `manual`. The other agents are
+  always manual, because kb installs no hooks for them.
 - **Only this store's installations are judged.** Template drift compares
-  what kb wrote (skill, CLAUDE.md pointer, AGENTS.md/GEMINI.md block,
-  managed rules file) with what this kb would write now. A user-wide pointer
+  what kb wrote (skill, CLAUDE.md pointer and the POINTER.md it imports,
+  AGENTS.md/GEMINI.md block, managed rules file) with what this kb would
+  write now. A user-wide pointer
   seen from a repo bundle was written for the hub. It is listed as another
   knowledge base's and not checked, because its fix would have to run against
   the hub. kb's hooks count whoever installed them: they find the store from
@@ -966,11 +1012,33 @@ answers it in one report.
   `blocked`, `disabled`, `unsupported`, `never_scanned`, `pending`,
   `up_to_date`, `empty`, `absent`. Read state comes from the record each
   adapter keeps, compared the way the adapter compares it:
+  - Transcripts are found the way a scan finds them, in every directory
+    below the session store (a Claude Code subagent's included). A path that
+    cannot be read makes the source `failed`, never empty or out of scope.
   - A transcript counts as read when its state record exists, and as complete
-    when the recorded offset reached the file's size.
-  - A Claude memory file is compared with the import ledger's hash. A topic
-    that became a user note or empty after it was imported still counts: its
-    entry stays, and the scan flags a conflict for it.
+    when extraction would resume at its end: a file now shorter than the
+    recorded offset is read again from its start (one rule, `ReadFrom`,
+    shared with extraction).
+  - A Claude Code transcript is hook-captured only when doctor can confirm
+    a hook reads it for this store. A capture hook (PreCompact, SessionEnd)
+    must run for a session started in that session's directory. The hook
+    must feed this store: store discovery from that directory selects it (a
+    repository with its own bundle feeds that bundle). And the transcript
+    must be the session's main one: hooks read `transcript_path`, so a
+    subagent's own transcript under `subagents/` is read by a scan only.
+    Anything else is reported as needing a scan or as disabled, and a source
+    with some of each is `mixed`.
+  - Memory is captured when a SessionEnd hook that feeds this store runs
+    somewhere the store's sessions start, because that hook scans every
+    memory directory.
+  - A failed compaction-summary job records the transcript it stood for
+    and the compaction boundary. It is reported with whether that
+    transcript has been read past the boundary since.
+  - Claude memory comes from the scan plan. A deletion the scan has not
+    recorded yet is advised as "scan first, then verify or deprecate". A
+    check made before the scan records the deletion would not count as one
+    made after it, so it would be asked for again. A directory that is gone
+    is still reported, from the ledger.
   - A Codex session (§2.10) is one unit, read from its newest summary in
     either store and compared with the hash recorded for the session. A
     session that ran outside every project here is counted, not imported.
@@ -1000,9 +1068,17 @@ answers it in one report.
   problem only after a day without writes. Until then its session may still
   be running.
 - **No remote is not synchronized.** The sync mode is `local_only` (git, no
-  remote), `git_no_upstream`, `git_synced` or `snapshot`. `snapshot` means the
-  knowledge directory is not in a git work tree, so nothing can update it or
-  share from it. A snapshot exchange with a manifest (issue #11 item 4) should
+  remote), `git_no_upstream`, `git_synced` or `snapshot`. `git_synced` needs
+  a configured remote and a remote-tracking upstream. A branch tracking
+  another local branch shares nothing, and is repaired with an explicit
+  `git push -u` (`kb sync` follows the local upstream). The last fetch is
+  the upstream's: a FETCH_HEAD counts only when it lists the upstream
+  branch fetched from the upstream's remote,
+  else the remote-tracking ref's own history says when it last moved, and
+  when neither does, doctor says the fetch time is not known. The repair for
+  a missing upstream names the remote found (`kb sync` sets the upstream on
+  `origin` only). `snapshot` means the knowledge directory is not in a git
+  work tree, so nothing can update it or share from it. A snapshot exchange with a manifest (issue #11 item 4) should
   be reported here once it exists.
 - **Every problem names its fix**, a command where one exists. Unsupported
   content has none yet, and the report says so. `--json` carries
