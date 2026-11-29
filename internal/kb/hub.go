@@ -359,6 +359,10 @@ const registryLock = "registry.lock"
 // callers for whom saving is best effort can ignore the error.
 func (s *Store) updateRegistry(fn func(*registry) bool) error {
 	s.coCache, s.selCache, s.repoCache = nil, nil, nil
+	if s.readOnly {
+		fn(s.loadRegistry()) // this process sees the change; nothing is saved
+		return nil
+	}
 	unlock, err := s.lockFile(registryLock)
 	if err != nil {
 		fn(s.loadRegistry())
@@ -473,7 +477,7 @@ func (s *Store) RecordChange(op, id string, actor Actor, detail string) error {
 
 // ForDir returns a store on the same hub with the project of dir attached.
 func (s *Store) ForDir(dir string) *Store {
-	c := &Store{Dir: s.Dir, Hub: s.Hub, Cfg: s.Cfg, Now: s.Now, gits: map[string]*gitCache{}, baselinePath: s.baselinePath, baselineRepo: s.baselineRepo, baselineRef: s.baselineRef}
+	c := &Store{Dir: s.Dir, Hub: s.Hub, Cfg: s.Cfg, Now: s.Now, gits: map[string]*gitCache{}, baselinePath: s.baselinePath, baselineRepo: s.baselineRepo, baselineRef: s.baselineRef, readOnly: s.readOnly}
 	if !s.Hub {
 		c.CodeRoot = s.CodeRoot
 		return c

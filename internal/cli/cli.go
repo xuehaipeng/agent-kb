@@ -28,6 +28,9 @@ type App struct {
 	Stderr io.Writer
 	root   string
 	as     string
+	// scanErrors: what a memory scan reported it could not import. It
+	// reports them and goes on, so they are not an error of the command.
+	scanErrors []string
 }
 
 const usage = `kb - shared, cross-checked knowledge for coding agents (agent-kb)
@@ -93,6 +96,9 @@ Set up and maintain:
   kb lint [--staged] [--fix]  deterministic checks; exit 1 on errors
   kb maintain                 index + pointer refresh + lint (cron-safe)
   kb sync [--no-push]         git pull --rebase, reindex, commit knowledge, push (hub or repo bundle)
+  kb doctor [--json]          does capture and sharing work here? store, sync, each agent's hooks, capture mode
+                              and installed files, each memory/transcript source; every problem names its fix.
+                              Read-only: no fetch, no write, no model call. --json is versioned
   kb pointer                  print the always-on pointer text
 
 Capture and integration:
@@ -179,6 +185,8 @@ done:
 		return a.cmdMaintain(rest)
 	case "sync":
 		err = a.cmdSync(rest)
+	case "doctor":
+		err = a.cmdDoctor(rest)
 	case "pointer":
 		err = a.cmdPointer(rest)
 	case "extract":
@@ -191,6 +199,9 @@ done:
 		err = a.cmdBench(rest)
 	default:
 		err = fmt.Errorf("unknown command %q (see 'kb help')", cmd)
+	}
+	if cmd == "extract" || cmd == "sync" {
+		a.recordRun("", err)
 	}
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -939,9 +950,11 @@ func (a *App) cmdExtract(args []string) error {
 	}
 	if thenSync {
 		defer func() {
-			if err := a.cmdSync(nil); err != nil {
+			err := a.cmdSync(nil)
+			if err != nil {
 				fmt.Fprintln(a.Stderr, "kb: sync after extract:", err)
 			}
+			a.recordRun("sync", err)
 		}()
 	}
 	s, err := a.store()
@@ -973,6 +986,7 @@ func (a *App) cmdExtract(args []string) error {
 		}
 		report := extract.ScanMemories(s, which, extract.ImportOptions{Command: command, DryRun: o.DryRun, Force: forceImport, Projects: scanProjects, Out: a.Stderr, AcceptConflicts: acceptConflicts, Settings: settingsFiles})
 		a.out("%s\n", strings.Join(report, "\n"))
+		a.scanErrors = extract.ReportErrors(report)
 		return nil
 	}
 	if scan != "" {
@@ -1088,6 +1102,28 @@ func (a *App) cmdBench(args []string) error {
 	}
 	a.out("These numbers describe the judged cases only. File context stays off until they say it helps.\n")
 	return nil
+}
+
+// recordRun lets a job a hook started in the background record its own
+// outcome for kb doctor (its output shares a log with jobs running at the
+// same time). label "" is the job's own kind; nothing is recorded outside
+// such a job.
+func (a *App) recordRun(label string, err error) {
+	r, ok := extract.ParseBackgroundEnv()
+	if !ok {
+		return
+	}
+	if label != "" {
+		r.Label = label
+	} else {
+		r.Errors = a.scanErrors
+	}
+	if err != nil {
+		r.Failed, r.Error = true, err.Error()
+	}
+	if s, serr := a.store(); serr == nil {
+		_ = extract.RecordBackgroundRun(s, r)
+	}
 }
 
 func guessSource(p string) string {

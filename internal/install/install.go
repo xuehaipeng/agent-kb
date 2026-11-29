@@ -644,34 +644,7 @@ func Claude(s *kb.Store, global bool, opts map[string]string) (*Result, error) {
 		return nil, err
 	}
 	res.changed(skill, did)
-	want := generic(claudeDeliveryEvents...)
-	var drop []hookSpec
-	if in.Capture == kb.CaptureFull {
-		want = append(want, generic(claudeCaptureEvents...)...)
-	} else {
-		drop = append(drop, generic(claudeCaptureEvents...)...)
-	}
-	if in.RuleRefresh {
-		want = append(want, generic(claudeRefreshEvent)...)
-	} else {
-		drop = append(drop, generic(claudeRefreshEvent)...)
-	}
-	if in.SummaryCapture {
-		want = append(want, generic(claudeSummaryEvent)...)
-	} else {
-		drop = append(drop, generic(claudeSummaryEvent)...)
-	}
-	fc := fileContextSpecs(in.FileContext)
-	want = append(want, fc...)
-	for _, sp := range fileContextSpecs(kb.FileContextPre) { // every file-context hook not wanted now
-		wanted := false
-		for _, w := range fc {
-			wanted = wanted || w.Event == sp.Event
-		}
-		if !wanted {
-			drop = append(drop, sp)
-		}
-	}
+	want, drop := claudeHookPlan(in)
 	did, err = mergeClaudeSettings(settings, want, drop)
 	if err != nil {
 		return nil, err
@@ -712,6 +685,39 @@ func Claude(s *kb.Store, global bool, opts map[string]string) (*Result, error) {
 	}
 	res.Notes = append(res.Notes, "Optional MCP instead of the CLI: claude mcp add kb -- kb mcp --as claude-code")
 	return res, nil
+}
+
+// claudeHookPlan is the kb hooks an installation's choices call for, and
+// the kb hooks they leave out (removed from the settings if present).
+func claudeHookPlan(in *kb.ClaudeInstall) (want, drop []hookSpec) {
+	want = generic(claudeDeliveryEvents...)
+	if in.Capture == kb.CaptureFull {
+		want = append(want, generic(claudeCaptureEvents...)...)
+	} else {
+		drop = append(drop, generic(claudeCaptureEvents...)...)
+	}
+	if in.RuleRefresh {
+		want = append(want, generic(claudeRefreshEvent)...)
+	} else {
+		drop = append(drop, generic(claudeRefreshEvent)...)
+	}
+	if in.SummaryCapture {
+		want = append(want, generic(claudeSummaryEvent)...)
+	} else {
+		drop = append(drop, generic(claudeSummaryEvent)...)
+	}
+	fc := fileContextSpecs(in.FileContext)
+	want = append(want, fc...)
+	for _, sp := range fileContextSpecs(kb.FileContextPre) { // every file-context hook not wanted now
+		wanted := false
+		for _, w := range fc {
+			wanted = wanted || w.Event == sp.Event
+		}
+		if !wanted {
+			drop = append(drop, sp)
+		}
+	}
+	return want, drop
 }
 
 // nativeRulesBlock is the managed rules file: the rules between kb's

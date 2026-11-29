@@ -406,6 +406,47 @@ which returns at most five entries. They land as `unverified` with the session
 as their cited source. Offsets make repeated runs incremental, and a recursion
 guard stops the extractor's own session from re-triggering the hook.
 
+### Is capture working here? `kb doctor`
+
+```bash
+kb doctor          # short report; every problem names the command that fixes it
+kb doctor --json   # the same, versioned ("version": 1)
+```
+
+`kb doctor` answers from local state alone whether capture and sharing work on
+this machine:
+
+- **Store:** the hub or repo bundle in use, and the current repository's
+  project (or none).
+- **Sync:** `local_only` (no git remote, so nothing leaves this machine),
+  `git_no_upstream`, `git_synced`, or `snapshot` (not in git, so nothing
+  updates it). For `git_synced`, commits ahead and behind are counted from
+  local refs as of the last fetch. No remote is never reported as
+  synchronized.
+- **Agents** (Claude Code, Codex, Antigravity, Hermes): the report covers four
+  things.
+  - The kb hooks a Claude Code session started here actually gets, from every
+    settings file it reads, not from what the install recorded.
+  - The capture mode they amount to: `full`, `partial` or `manual`.
+  - Hooks the install recorded that are gone.
+  - Whether the skill, pointer, AGENTS.md block or managed rules file still
+    match what this kb writes.
+- **Sources** (Claude Code transcripts and memory, Codex sessions and memory,
+  Hermes and Antigravity memory): for each one, the report gives:
+  - where it was found, and the adapter that reads it;
+  - when content was last taken from it;
+  - files never read;
+  - memory directories whose project is not established;
+  - a status: `up_to_date`, `empty`, `absent`, `pending`, `never_scanned`,
+    `disabled` (capture is manual here), `unsupported` (files no adapter reads,
+    or too large for one import), `unresolved`, `blocked` (imported into
+    another project before, so scans skip it until that is settled) or
+    `failed` (the last background job of its kind recorded a failure).
+
+It is read-only: it does not register the checkout, takes no lock, does not
+fetch and calls no model. Its exit code is 0 whatever it finds: read
+`problems` in the JSON.
+
 ### Hermes host
 
 ```bash
@@ -454,6 +495,7 @@ Reviews by the author's own model family are allowed and labelled as such.
 ```bash
 kb status [--all]  # scope, counts, disputes, stale and unknown-freshness entries, open reviews, unsynced changes
 kb status --access # what was never or least recently retrieved on this machine (a hint, not a verdict)
+kb doctor          # is capture and sharing working here: hooks, capture mode, sources, sync (read-only)
 kb lint            # schema, timestamps, links, footnotes, secrets, retired terms, index drift
 kb lint --staged   # + immutability of decisions (used by the pre-commit hook)
 kb maintain        # index + pointer refresh + lint + status; safe for cron

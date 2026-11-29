@@ -933,6 +933,82 @@ session.
   the documented behaviour and the local transcripts above; nothing was
   tested against a live `/branch` or `/cd`.
 
+### 2.21 Health and source diagnostics *(issue #11 item 2)*
+
+Whether capture and sharing work on a machine was spread over `kb status`,
+`kb rules --delivery`, install notes and files under `.kb/`, and parts of it
+were reported nowhere. On one machine capture had been manual all along and
+kb had never read a transcript; finding that took a manual dig. `kb doctor`
+answers it in one report.
+
+- **Read-only.** The store is opened without registering the current
+  checkout (`kb.DiscoverReadOnly`: registry updates stay in memory). Git
+  runs with `--no-optional-locks`, so `status` does not rewrite the index.
+  No kb lock is taken: a running extraction is not held up, and the files it
+  replaces atomically are read as they are. Nothing is fetched: ahead and
+  behind count commits touching the knowledge directory between local refs,
+  as of the last fetch, whose time is reported. No model runs.
+- **What is there, not what was recorded.** A Claude Code session's kb hooks
+  come from every settings file it reads here (user, project, local). The
+  install record says what should be there, and differences are reported
+  both ways: a recorded hook removed by hand, and a capture hook present
+  although manual capture was recorded. Capture mode follows the hooks:
+  `full` (PreCompact and SessionEnd), `partial`, `manual`. The other agents
+  are always manual, because kb installs no hooks for them.
+- **Only this store's installations are judged.** Template drift compares
+  what kb wrote (skill, CLAUDE.md pointer, AGENTS.md/GEMINI.md block,
+  managed rules file) with what this kb would write now. A user-wide pointer
+  seen from a repo bundle was written for the hub. It is listed as another
+  knowledge base's and not checked, because its fix would have to run against
+  the hub. kb's hooks count whoever installed them: they find the store from
+  the session's directory.
+- **One status per source**, the first that holds: `failed`, `unresolved`,
+  `blocked`, `disabled`, `unsupported`, `never_scanned`, `pending`,
+  `up_to_date`, `empty`, `absent`. Read state comes from the record each
+  adapter keeps, compared the way the adapter compares it:
+  - A transcript counts as read when its state record exists, and as complete
+    when the recorded offset reached the file's size.
+  - A Claude memory file is compared with the import ledger's hash. A topic
+    that became a user note or empty after it was imported still counts: its
+    entry stays, and the scan flags a conflict for it.
+  - A Codex session (§2.10) is one unit, read from its newest summary in
+    either store and compared with the hash recorded for the session. A
+    session that ran outside every project here is counted, not imported.
+    The top-level files of the stores are aggregates of the same sessions,
+    left out on purpose while there are summaries.
+  - Any other file the model imports (Hermes, Antigravity, Codex before
+    summaries) is compared with the hash an import records for its whole
+    content.
+  - A transcript or Codex session counts only when a scan would route it to
+    this store.
+  - In a repo bundle, other repositories' memory directories are counted, not
+    listed.
+  - `unsupported`: files under a source's roots that no adapter reads, or
+    that are larger than one import takes (they stay pending until smaller).
+  - `blocked`: a Claude memory directory imported into one project now
+    belongs to another. Every scan skips it until `--accept-conflicts` or a
+    mapping back settles it.
+  - `failed` means the last background job of that kind recorded a failure.
+    A hook passes each job it starts its kind (`KB_BACKGROUND_RUN`), and
+    the job records its own outcome in `.kb/background/<kind>.json` (local).
+    The log can't be used: SessionEnd starts the extraction and the memory
+    scan together, and their output interleaves in `.kb/extract.log`. A
+    memory scan reports a file or directory it could not import and still
+    exits 0, so its `error:` lines are its failures, and each is attributed
+    to the directory it names.
+- **Recent is not missing.** A transcript the hooks have not read yet is a
+  problem only after a day without writes. Until then its session may still
+  be running.
+- **No remote is not synchronized.** The sync mode is `local_only` (git, no
+  remote), `git_no_upstream`, `git_synced` or `snapshot`. `snapshot` means the
+  knowledge directory is not in a git work tree, so nothing can update it or
+  share from it. A snapshot exchange with a manifest (issue #11 item 4) should
+  be reported here once it exists.
+- **Every problem names its fix**, a command where one exists. Unsupported
+  content has none yet, and the report says so. `--json` carries
+  `version: 1`: fields may be added, and removing or redefining one bumps the
+  version. The exit code is 0 whatever is found.
+
 ## 3. Doc C (ChatGPT plan) review
 
 **Adopted in rev 2** (also: §2.9, repo docs as the source of truth):
@@ -982,6 +1058,7 @@ session.
 | `kb review submit / list / show / verdict / revise / close` | optional cross-review |
 | `kb status [--all]`, `kb lint`, `kb index`, `kb maintain` | health and upkeep |
 | `kb sync` | pull/rebase, reindex, commit, push |
+| `kb doctor [--json]` | read-only health report: store and project, sync mode, each agent's actual hooks, capture mode and template drift, each memory/transcript source's status; every problem names its fix (§2.21) |
 | `kb extract [--scan codex/claude/memories]`, `kb hook claude` | capture from transcripts and agents' memory files |
 | `kb mcp` | stdio MCP server (6 tools) |
 

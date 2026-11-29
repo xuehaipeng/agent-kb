@@ -237,20 +237,33 @@ func (a *App) spawn(s *kb.Store, in hookInput, args []string, label string) erro
 	}
 	defer logf.Close()
 	fmt.Fprintf(logf, "--- %s %s %s session=%s\n", in.HookEventName, label, filepath.Base(in.TranscriptPath), in.SessionID)
-	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), extract.GuardEnv+"=1")
+	cmd := backgroundCmd(s, in, exe, args, label)
 	cmd.Stdout, cmd.Stderr = logf, logf
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+// backgroundCmd is the command of a background job, not yet started.
+func backgroundCmd(s *kb.Store, in hookInput, exe string, args []string, label string) *exec.Cmd {
+	cmd := exec.Command(exe, args...)
+	cmd.Env = append(os.Environ(), backgroundEnv(in, label)...)
 	cmd.Dir = s.Dir
 	if s.CodeRoot != "" {
 		cmd.Dir = s.CodeRoot
 	} else if in.CWD != "" {
 		cmd.Dir = in.CWD
 	}
-	detach(cmd)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return cmd.Process.Release()
+	return cmd
+}
+
+// backgroundEnv is what a background job is started with: the guard that
+// keeps its model's own hooks from starting more jobs, and what the job is,
+// so it records its outcome where kb doctor reads it.
+func backgroundEnv(in hookInput, label string) []string {
+	return []string{extract.GuardEnv + "=1", extract.BackgroundEnv + "=" + label + "\t" + in.HookEventName + "\t" + filepath.Base(in.TranscriptPath)}
 }
 
 // hookFileContext is the opt-in file-context hook: after a successful Read,
