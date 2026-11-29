@@ -73,7 +73,7 @@ func TestDoctorReviewDisabledHooks(t *testing.T) {
 	if a := r.agent(t, "claude-code"); a.Capture != kb.CaptureManual || len(a.Hooks) != 0 || !strings.Contains(a.HooksOff, "settings.local.json") {
 		t.Fatalf("disableAllHooks in local settings: %+v", a)
 	}
-	if p := r.problem("are configured, but disableAllHooks is true in"); p == nil || !strings.Contains(p.Fix, "remove disableAllHooks from") {
+	if p := r.problem("configured, but disableAllHooks is true in", "sessions start without kb's rules"); p == nil || !strings.Contains(p.Fix, "remove disableAllHooks from") {
 		t.Fatalf("disabled-hooks problem: %+v\n%s", p, r.dump())
 	}
 	// The value left after precedence counts: project settings override
@@ -199,7 +199,7 @@ func TestDoctorReviewFailedSummary(t *testing.T) {
 	}
 	cmd, _ := fakeModel(t, base, "m", "[]")
 	must(t, "claude-code", "extract", "--transcript", transcript, "--final", "--cmd", cmd)
-	if tr = doctorJSON(t).source(t, "claude-code", "transcripts"); !strings.Contains(tr.Detail, "has been read since") {
+	if tr = doctorJSON(t).source(t, "claude-code", "transcripts"); !strings.Contains(tr.Detail, "has been read past the compaction since") {
 		t.Fatalf("after the transcript was read: %+v", tr)
 	}
 }
@@ -476,5 +476,310 @@ func TestDoctorReviewCodexV2Location(t *testing.T) {
 	os.MkdirAll(filepath.Join(home, ".codex", "memories"), 0o755)
 	if cm = doctorJSON(t).source(t, "codex", "memory"); len(cm.Locations) != 2 {
 		t.Fatalf("both stores: %+v", cm)
+	}
+}
+
+// --- the review of #17 (third round) ---
+
+// 1. A subagent's own transcript is read by a scan only: the capture hooks
+// read the session's main transcript.
+func TestDoctorRound3SubagentsScanOnly(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	must(t, "", "install", "claude") // full capture
+	nested := filepath.Join(home, ".claude", "projects", "-x-aiproxy", "sess", "subagents")
+	os.MkdirAll(nested, 0o755)
+	sub := filepath.Join(nested, "agent-one.jsonl")
+	os.WriteFile(sub, []byte(transcriptLine(repo, "sess", "check the cache")), 0o644)
+	old := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(sub, old, old)
+	r := doctorJSON(t)
+	tr := r.source(t, "claude-code", "transcripts")
+	if tr.Capture == extract.CaptureHook || tr.Capture == extract.CaptureMixed {
+		t.Fatalf("a subagent transcript counted as hook-covered: %+v", tr)
+	}
+	if p := r.problem("1 are subagents' own transcripts"); p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan claude") {
+		t.Fatalf("subagent problem: %+v\n%s", p, r.dump())
+	}
+}
+
+// 2. Settings are found the way Claude Code finds them for a session's
+// start directory: the shared file there only, the local file at the
+// repository root (the main checkout's, in a linked worktree).
+func TestDoctorRound3SettingsFromStartDirectory(t *testing.T) {
+	base, _ := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	must(t, "", "install", "claude", "--capture", "manual") // user-wide: no capture hooks
+	os.Chdir(repo)
+	must(t, "", "install", "claude", "--repo", "--capture", "full") // in repo/.claude/settings.json
+	capture := func(dir string) install.AgentHealth {
+		t.Helper()
+		os.Chdir(dir)
+		return doctorJSON(t).agent(t, "claude-code")
+	}
+	sub := filepath.Join(repo, "pkg")
+	if a := capture(repo); a.Capture != kb.CaptureFull {
+		t.Fatalf("at the root: %+v", a)
+	}
+	// The shared file is read from the start directory only: a session
+	// started in pkg/ does not get the hooks kb installed at the root.
+	if a := capture(sub); a.Capture != kb.CaptureManual {
+		t.Fatalf("in a subdirectory: %+v", a)
+	}
+	// The local file is read at the repository root, also from pkg/.
+	local := filepath.Join(repo, ".claude", "settings.local.json")
+	setJSON(t, local, "disableAllHooks", true)
+	if a := capture(sub); a.HooksOff == "" || !strings.Contains(a.HooksOff, filepath.Join(".claude", "settings.local.json")) || len(a.Hooks) != 0 {
+		t.Fatalf("root local settings from a subdirectory: %+v", a)
+	}
+	// In a linked worktree, at the main checkout's root; a local file in
+	// the start directory is read too, below it.
+	wt := filepath.Join(base, "wt")
+	git(t, repo, "worktree", "add", "-q", wt)
+	if a := capture(wt); len(a.Hooks) != 0 || !strings.Contains(a.HooksOff, "disableAllHooks") {
+		t.Fatalf("worktree, main checkout's local settings: %+v", a)
+	}
+	setJSON(t, filepath.Join(wt, ".claude", "settings.local.json"), "disableAllHooks", false)
+	if a := capture(wt); !strings.Contains(a.HooksOff, "disableAllHooks") {
+		t.Fatalf("worktree: the root's local file wins over the start directory's: %+v", a)
+	}
+}
+
+// 3. A repository with its own bundle: its hooks feed that bundle, so they
+// do not capture anything for the hub.
+func TestDoctorRound3HooksFeedingAnotherStore(t *testing.T) {
+	base, home := hubEnv(t)
+	own := mkRemoteRepo(t, base, "agent-kb")
+	must(t, "", "hub", "init")
+	must(t, "", "install", "claude", "--capture", "manual") // user-wide
+	os.Chdir(own)
+	must(t, "", "init", "--install", "claude") // its own bundle and repo-level capture hooks
+	pdir := filepath.Join(home, ".claude", "projects", "-x-agent-kb")
+	os.MkdirAll(filepath.Join(pdir, "memory"), 0o755)
+	os.WriteFile(filepath.Join(pdir, "s.jsonl"), []byte(transcriptLine(own, "s", "hi")), 0o644)
+	os.WriteFile(filepath.Join(pdir, "memory", "project_x.md"), []byte("---\nname: x\ndescription: A note\ntype: project\n---\n\nA note.\n"), 0o644)
+	os.Chdir(base) // the hub
+	r := doctorJSON(t)
+	if r.Store.Mode != "hub" {
+		t.Fatalf("store: %+v", r.Store)
+	}
+	tr := r.source(t, "claude-code", "transcripts")
+	if tr.Capture == extract.CaptureHook || tr.Capture == extract.CaptureMixed {
+		t.Fatalf("a repository bundle's hook counted for the hub: %+v", tr)
+	}
+	if p := r.problem("whose hooks feed another knowledge base"); p == nil {
+		t.Fatalf("no problem for sessions feeding another store\n%s", r.dump())
+	}
+	for _, s := range r.Sources {
+		if s.Adapter == extract.AdapterClaudeMemory && s.Capture == extract.CaptureHook {
+			t.Fatalf("memory counted as captured by another store's SessionEnd: %+v", s)
+		}
+	}
+}
+
+// 4 and 9. The upstream's fetch time is not refreshed by a fetch of
+// another branch of the same remote; and a branch that tracks a local
+// branch is repaired with an explicit push.
+func TestDoctorRound3FetchAndRepair(t *testing.T) {
+	_, home := hubEnv(t)
+	must(t, "", "hub", "init")
+	hub := filepath.Join(home, ".kb")
+	git(t, hub, "branch", "other")
+	git(t, hub, "branch", "--set-upstream-to=other", "main")
+	r := doctorJSON(t)
+	if r.Sync.LocalUpstream != "other" || r.problem("no git remote") == nil || !strings.Contains(r.problem("no git remote").Fix, "push -u origin main") {
+		t.Fatalf("local upstream, no remote: %+v\n%s", r.Sync, r.dump())
+	}
+	remote := filepath.Join(t.TempDir(), "hub.git")
+	git(t, hub, "init", "-q", "--bare", "-b", "main", remote)
+	git(t, hub, "remote", "add", "origin", remote)
+	r = doctorJSON(t)
+	if p := r.problem("tracks no remote branch"); r.Sync.Mode != kb.SyncNoUpstream || p == nil || !strings.Contains(p.Fix, "push -u origin main") {
+		t.Fatalf("local upstream with origin: %+v %+v", r.Sync, p)
+	}
+	git(t, hub, "push", "-q", "-u", "origin", "main")
+	git(t, hub, "push", "-q", "origin", "main:feature")
+	git(t, hub, "fetch", "-q", "origin")
+	git(t, hub, "reflog", "expire", "--expire=now", "--all")
+	month := time.Now().Add(-30 * 24 * time.Hour)
+	os.Chtimes(filepath.Join(hub, ".git", "FETCH_HEAD"), month, month)
+	if r = doctorJSON(t); r.problem("origin/main was last fetched 30 day(s) ago") == nil {
+		t.Fatalf("stale: %+v", r.Sync)
+	}
+	git(t, hub, "fetch", "-q", "origin", "feature")
+	if r = doctorJSON(t); r.Sync.LastFetch != "" && time.Since(mustTime(t, r.Sync.LastFetch)) < time.Hour {
+		t.Fatalf("a fetch of another branch was taken for the upstream's: %+v", r.Sync)
+	}
+}
+
+// 5. Advice for a deletion the scan has not recorded yet runs the scan
+// first; 6. a rename whose new file cannot be read defers the deletion
+// check, and two notes sharing a name are ambiguous, not a rename.
+func TestDoctorRound3ScanPlan(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	must(t, "claude-code", "add", "fact", "Seed fact", "-d", "so the project exists")
+	pdir := filepath.Join(home, ".claude", "projects", "-x-aiproxy")
+	mem := filepath.Join(pdir, "memory")
+	os.MkdirAll(mem, 0o755)
+	os.WriteFile(filepath.Join(pdir, "s.jsonl"), []byte(transcriptLine(repo, "s", "hi")), 0o644)
+	note := func(file, name, desc string) string {
+		p := filepath.Join(mem, file)
+		os.WriteFile(p, []byte("---\nname: "+name+"\ndescription: "+desc+"\ntype: project\n---\n\n"+desc+".\n"), 0o644)
+		return p
+	}
+	a := note("project_a.md", "shared", "Aiproxy deploys on Tuesdays")
+	b := note("project_b.md", "shared", "Kubedl queues are created per team")
+	scan := func() { t.Helper(); must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model") }
+	scan()
+	source := func(r *doctorReport) extract.SourceHealth {
+		t.Helper()
+		for _, s := range r.Sources {
+			if s.Adapter == extract.AdapterClaudeMemory && strings.HasSuffix(s.Location, filepath.Join("-x-aiproxy", "memory")) {
+				return s
+			}
+		}
+		t.Fatalf("no memory source\n%s", r.dump())
+		return extract.SourceHealth{}
+	}
+	// Two notes with one name: one renamed (and edited), the other deleted.
+	// Which survived is not known: the scan imports and flags neither.
+	os.Remove(a)
+	os.Remove(b)
+	note("project_c.md", "shared", "Aiproxy deploys on Tuesdays and Thursdays")
+	r := doctorJSON(t)
+	if m := source(r); m.Deleted != 0 || m.Ambiguous != 3 { // both gone notes and the new one
+		t.Fatalf("a name shared by two notes: %+v", m)
+	}
+	if r.problem("may be renamed copies of one another") == nil {
+		t.Fatalf("no ambiguity problem\n%s", r.dump())
+	}
+	// Settle it: deprecate both entries' sources by making c a new note.
+	os.Remove(filepath.Join(mem, "project_c.md"))
+	r = doctorJSON(t)
+	p := r.problem("2 imported note(s) were deleted")
+	if p == nil || !strings.HasPrefix(p.Fix, "kb extract --scan claude-memory first") {
+		t.Fatalf("advice before the scan records the deletion: %+v\n%s", p, r.dump())
+	}
+	scan()
+	r = doctorJSON(t)
+	if p = r.problem("2 imported note(s) were deleted"); p == nil || strings.Contains(p.Fix, "first") {
+		t.Fatalf("advice after the scan recorded it: %+v", p)
+	}
+
+	// A rename whose new file cannot be read: the scan checks no deletion
+	// while the directory cannot be read completely (not even those it
+	// flagged before), and neither does doctor.
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		return
+	}
+	d := note("project_d.md", "dee", "Kubedl uses volcano queues")
+	scan()
+	moved := filepath.Join(mem, "project_d2.md")
+	os.Rename(d, moved)
+	os.Chmod(moved, 0o000)
+	t.Cleanup(func() { os.Chmod(moved, 0o644) })
+	m := source(doctorJSON(t))
+	if m.Deferred != 3 || m.Status != extract.StatusFailed || m.Deleted != 0 {
+		t.Fatalf("unreadable rename destination: %+v", m)
+	}
+}
+
+// 7. A failed summary is judged by the transcript and boundary the job
+// recorded: a same-named transcript elsewhere does not stand in for it,
+// and a turn appended after the transcript was read past the compaction
+// does not make it look unread again.
+func TestDoctorRound3SummaryBoundary(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	must(t, "", "install", "claude")
+	long := strings.Repeat("We traced the hang to the vitest worker pool on Node 24. ", 40)
+	body := transcriptLine(repo, "s1", "why does pnpm test hang?") + `{"type":"assistant","sessionId":"s1","message":{"role":"assistant","content":[{"type":"text","text":"` + long + `"}]}}` + "\n"
+	mk := func(project string) string {
+		dir := filepath.Join(home, ".claude", "projects", project)
+		os.MkdirAll(dir, 0o755)
+		p := filepath.Join(dir, "s1.jsonl")
+		os.WriteFile(p, []byte(body), 0o644)
+		return p
+	}
+	transcript, twin := mk("-x-aiproxy"), mk("-y-aiproxy")
+	info, _ := os.Stat(transcript)
+	summary := filepath.Join(base, "summary.md")
+	os.WriteFile(summary, []byte(strings.Repeat("The vitest worker pool deadlocks on Node 24; use --no-isolate. ", 10)), 0o644)
+	t.Setenv(extract.BackgroundEnv, "summary\tPostCompact\ts1.jsonl")
+	kbRun(t, "claude-code", "", "extract", "--summary", summary, "--session", "s1", "--covers", transcript, "--upto", strconv.FormatInt(info.Size(), 10), "--compaction", "1", "--cmd", "/nonexistent/model")
+	t.Setenv(extract.BackgroundEnv, "")
+	cmd, _ := fakeModel(t, base, "m", "[]")
+	must(t, "claude-code", "extract", "--transcript", twin, "--final", "--cmd", cmd)
+	if tr := doctorJSON(t).source(t, "claude-code", "transcripts"); !strings.Contains(tr.Detail, "still awaits capture up to byte") {
+		t.Fatalf("the same-named twin stood in for the transcript: %+v", tr)
+	}
+	must(t, "claude-code", "extract", "--transcript", transcript, "--final", "--cmd", cmd)
+	f, _ := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.WriteString(transcriptLine(repo, "s1", "one more turn"))
+	f.Close()
+	if tr := doctorJSON(t).source(t, "claude-code", "transcripts"); !strings.Contains(tr.Detail, "read past the compaction since") {
+		t.Fatalf("an appended turn made the recovered range look unread: %+v", tr)
+	}
+}
+
+// 8. A transcript store reached through a symbolic link is walked, and its
+// files keep the paths their read positions were recorded under.
+func TestDoctorRound3SymlinkedStore(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	real := filepath.Join(base, "elsewhere", "projects")
+	os.MkdirAll(filepath.Join(real, "-x-aiproxy"), 0o755)
+	os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
+	if err := os.Symlink(real, filepath.Join(home, ".claude", "projects")); err != nil {
+		t.Skip("no symbolic links here")
+	}
+	long := strings.Repeat("We traced the hang to the vitest worker pool on Node 24. ", 40)
+	os.WriteFile(filepath.Join(real, "-x-aiproxy", "s.jsonl"), []byte(transcriptLine(repo, "s", "hi")+
+		`{"type":"assistant","sessionId":"s","message":{"role":"assistant","content":[{"type":"text","text":"`+long+`"}]}}`+"\n"), 0o644)
+	if tr := doctorJSON(t).source(t, "claude-code", "transcripts"); tr.Files != 1 || tr.NeverImported != 1 {
+		t.Fatalf("symlinked store: %+v", tr)
+	}
+	cmd, _ := fakeModel(t, base, "m", "[]")
+	must(t, "claude-code", "extract", "--transcript", filepath.Join(home, ".claude", "projects", "-x-aiproxy", "s.jsonl"), "--final", "--cmd", cmd)
+	if tr := doctorJSON(t).source(t, "claude-code", "transcripts"); tr.Imported != 1 {
+		t.Fatalf("read position under the configured path: %+v", tr)
+	}
+}
+
+// 10. Hidden and non-.json files in managed-settings.d are ignored; 11. the
+// warning names what the suppressed hooks do, not more.
+func TestDoctorRound3ManagedDropInsAndWarning(t *testing.T) {
+	base, home := hubEnv(t)
+	repo := mkRemoteRepo(t, base, "aiproxy")
+	must(t, "", "hub", "init")
+	os.Chdir(repo)
+	must(t, "", "install", "claude")
+	managedSettings(t, map[string]string{
+		"managed-settings.json":                 `{}`,
+		"managed-settings.d/.hidden.json":       `{"allowManagedHooksOnly": true}`,
+		"managed-settings.d/team.json.disabled": `{"allowManagedHooksOnly": true}`,
+	})
+	if a := doctorJSON(t).agent(t, "claude-code"); a.Capture != kb.CaptureFull || a.HooksOff != "" {
+		t.Fatalf("hidden or non-.json drop-ins were read: %+v", a)
+	}
+	// A managed SessionEnd keeps running under a user-level disableAllHooks:
+	// sessions are still captured at their end, and the warning says only
+	// what is lost.
+	managedSettings(t, map[string]string{"managed-settings.json": `{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"kb hook claude"}]}]}}`})
+	setJSON(t, filepath.Join(home, ".claude", "settings.json"), "disableAllHooks", true)
+	r := doctorJSON(t)
+	p := r.problem("configured, but disableAllHooks is true in")
+	if p == nil || strings.Contains(p.Message, "SessionEnd") || strings.Contains(p.Message, "not captured when they end") || !strings.Contains(p.Message, "sessions start without kb's rules") {
+		t.Fatalf("warning: %+v\n%s", p, r.dump())
 	}
 }

@@ -268,6 +268,14 @@ type rootReport struct {
 	legacy                                    int
 	errors                                    int
 	details                                   []string
+	// files: what was decided for each file (and each source no longer
+	// there), for a plan (ImportOptions.Plan).
+	files []FilePlan
+}
+
+// decide records what the scan decided for one file or source.
+func (r *rootReport) decide(path, decision, entry string) {
+	r.files = append(r.files, FilePlan{Path: path, Decision: decision, Entry: entry})
 }
 
 func (r *rootReport) line(root MemoryRoot, dry bool) string {
@@ -306,17 +314,85 @@ func (r *rootReport) line(root MemoryRoot, dry bool) string {
 	return out
 }
 
+// Decisions a memory scan makes, file by file, as a plan reports them.
+const (
+	PlanUnchanged = "unchanged" // read before, as it is now
+	PlanImport    = "import"    // never imported: a scan would take it
+	PlanUpdate    = "update"    // changed since: a scan would update its entry
+	PlanRename    = "rename"    // a known note under a new name (one-to-one): its entry follows
+	PlanFallback  = "fallback"  // read through the model; Fallback says what that import decides
+	PlanSkip      = "skip"      // left out on purpose (an index, a user note, an empty note)
+	PlanConflict  = "conflict"  // changed in a way the scan will not apply over its entry
+	PlanAmbiguous = "ambiguous" // a rename that cannot be told apart: nothing is imported or flagged
+	PlanError     = "error"     // could not be read or imported
+	// A note gone while its entry stands: flagged by this scan, or by an
+	// earlier one (and not checked since).
+	PlanDeleted        = "deleted"
+	PlanDeletedFlagged = "deleted-flagged"
+	// A note gone, but the directory was not read completely: deletions
+	// are not checked until it is.
+	PlanDeferred = "deferred"
+)
+
+// FilePlan is what a memory scan would do with one file, or with a source
+// that is no longer there.
+type FilePlan struct {
+	Path     string `json:"path"`
+	Decision string `json:"decision"`
+	Entry    string `json:"entry,omitempty"`
+	// Fallback: for PlanFallback, what the model import decides first
+	// (FileUnchanged, FileImport, FileChanged, FileTooLarge).
+	Fallback string `json:"fallback,omitempty"`
+}
+
+// RootPlan is what a memory scan would do with one directory.
+type RootPlan struct {
+	Root MemoryRoot
+	// Skipped: why the scan leaves the whole directory alone. Then it holds
+	// no files. Elsewhere and ElsewhereEntries are set when the directory's
+	// notes were imported into another project before.
+	Skipped          string
+	Elsewhere        string
+	ElsewhereEntries []string
+	Gone             bool   // the directory itself no longer exists (known from the ledger)
+	Unchecked        string // why a directory imported before cannot be checked now
+	Files            []FilePlan
+	LastImport       string // the latest import recorded for its files
+}
+
+// MemoryPlan is what a scan of Claude Code's memory would do now.
+type MemoryPlan struct {
+	Roots []RootPlan
+	Err   error // the scan could not start (its ledger cannot be read)
+}
+
+// PlanClaudeMemory runs the Claude memory scan as a plan: the same
+// decisions, file by file, with nothing written, no model called and no
+// lock taken (kb doctor reports it while a real scan may be running).
+func PlanClaudeMemory(s *kb.Store, o ImportOptions) *MemoryPlan {
+	p := &MemoryPlan{}
+	o.Plan, o.DryRun = p, true
+	ImportClaudeMemory(s, o)
+	return p
+}
+
 // ImportClaudeMemory imports every auto-memory directory and returns one
 // report block per directory.
 func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 	roots := ClaudeMemoryRoots(s, o)
-	unlock, err := s.LockLocal("import-ledger.lock")
-	if err != nil {
-		return []string{"claude memory: error: " + err.Error()}
+	plan := o.Plan
+	if plan == nil {
+		unlock, err := s.LockLocal("import-ledger.lock")
+		if err != nil {
+			return []string{"claude memory: error: " + err.Error()}
+		}
+		defer unlock()
 	}
-	defer unlock()
 	l, err := loadLedger(s)
 	if err != nil {
+		if plan != nil {
+			plan.Err = err
+		}
 		return []string{"claude memory: error: " + err.Error()}
 	}
 	var report []string
@@ -324,6 +400,7 @@ func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 		switch {
 		case !root.Mapped:
 			report = append(report, fmt.Sprintf("%s: skipped (%s)", displayPath(root.Dir), root.Why))
+			plan.add(RootPlan{Root: root, Skipped: root.Why})
 			continue
 		case len(o.Projects) > 0 && !o.wants(projectOr(s, root.Project)):
 			report = append(report, fmt.Sprintf("%s: skipped (not in the selected projects)", displayPath(root.Dir)))
@@ -338,6 +415,7 @@ func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 			if !o.AcceptConflicts {
 				report = append(report, fmt.Sprintf("%s: skipped (%d of its files were imported into %s, and the directory now belongs to %s; nothing is moved on its own: re-run with --accept-conflicts to import it into %s and leave the entries in %s as they are, or map it back with --map-root %s=%s)",
 					displayPath(root.Dir), len(entries), then, now, now, then, displayPath(root.Dir), then))
+				plan.add(RootPlan{Root: root, Skipped: "imported into another project before", Elsewhere: then, ElsewhereEntries: entries})
 				continue
 			}
 			releaseRoot(l, root)
@@ -345,6 +423,10 @@ func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 		}
 		r, fallbacks := importMemoryRoot(s, l, root, o, false)
 		report = append(report, r.line(root, o.DryRun))
+		if plan != nil {
+			plan.add(RootPlan{Root: root, Files: planFallbacks(s, r.files, fallbacks, o), LastImport: lastImport(s, l, kb.RealPath(root.Dir), fallbacks)})
+			continue
+		}
 		if !o.DryRun {
 			if err := saveLedger(s, l); err != nil {
 				report = append(report, "  error: could not save the import ledger: "+err.Error())
@@ -383,12 +465,14 @@ func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 		}
 		if !gone {
 			report = append(report, fmt.Sprintf("%s: imported before, and not checked now (%s); nothing was compared with earlier imports", displayPath(dir), why))
+			plan.add(RootPlan{Root: root, Unchecked: why})
 			continue
 		}
 		r, _ := importMemoryRoot(s, l, root, o, true)
 		if r.missing+r.errors == 0 {
 			continue // nothing left there that still backs an entry
 		}
+		plan.add(RootPlan{Root: root, Gone: true, Files: r.files, LastImport: lastImport(s, l, dir, nil)})
 		report = append(report, r.line(root, o.DryRun)+"\n  the directory itself no longer exists")
 		if !o.DryRun {
 			if err := saveLedger(s, l); err != nil {
@@ -479,6 +563,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 	if err != nil {
 		r.errors++
 		r.details = append(r.details, "error: "+err.Error()+" (nothing was compared with earlier imports)")
+		r.decide(root.Dir, PlanError, "")
 		return r, nil
 	}
 	// The ledger knows a directory and its files by their resolved paths, so
@@ -507,6 +592,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			complete = false
 			r.errors++
 			r.details = append(r.details, fmt.Sprintf("error: %s could not be read", e.Name()))
+			r.decide(p, PlanError, "")
 			present[filepath.Join(keyDir, e.Name())] = true // unreadable is not deleted
 			continue
 		}
@@ -563,8 +649,10 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 	for p, g := range gone {
 		vanished[p] = g
 	}
+	renamedEntry := map[string]string{} // new path -> the entry of the source it continues
 	move := func(from string, to string) {
 		taken[to], movedFrom[from] = true, true
+		renamedEntry[to] = gone[from].Entry
 		r.renamed++
 		if o.DryRun {
 			return
@@ -671,18 +759,27 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 
 	for _, f := range files {
 		base := filepath.Base(f.path)
-		if ambiguous[f.key] || (o.DryRun && taken[f.key]) {
+		if ambiguous[f.key] {
+			r.decide(f.path, PlanAmbiguous, "")
 			continue
+		}
+		if taken[f.key] {
+			r.decide(f.path, PlanRename, renamedEntry[f.key])
+			if o.DryRun {
+				continue
+			}
 		}
 		if base == "MEMORY.md" {
 			links, rest := splitIndex(string(f.data), root.Dir)
 			if len([]rune(rest)) < minImportContentLen {
 				r.index++
+				r.decide(f.path, PlanSkip, "")
 				continue
 			}
 			// A legacy or mixed index holds notes of its own. Its pointers
 			// to topic files are left out: those files are imported directly.
 			r.fallback++
+			r.decide(f.path, PlanFallback, "")
 			r.details = append(r.details, fmt.Sprintf("fallback: %s holds notes besides its %d link(s)", base, links))
 			fallbacks = append(fallbacks, FileSource{Path: f.path, Kind: KindMemory, Agent: root.Agent, Project: root.Project, Content: rest})
 			continue
@@ -727,10 +824,13 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 					tracked.Hash, tracked.Conflict, tracked.Missing, tracked.Updated = f.hash, "", "", now.Format(time.RFC3339)
 				}
 				r.unchanged++
+				r.decide(f.path, PlanUnchanged, tracked.Entry)
 			case tracked.Hash == f.hash && tracked.Conflict == "":
 				r.unchanged++ // settled earlier, and unchanged since
+				r.decide(f.path, PlanUnchanged, tracked.Entry)
 			default:
 				r.conflicts++
+				r.decide(f.path, PlanConflict, tracked.Entry)
 				r.details = append(r.details, fmt.Sprintf("conflict: %s can no longer be imported as one note (%s), so %s was left as it is. Update or deprecate it by hand, then run this scan with --accept-conflicts", base, why, tracked.Entry))
 				if !o.DryRun {
 					tracked.Hash, tracked.Conflict, tracked.Missing, tracked.Updated = f.hash, "the source is no longer a single typed note: "+why, "", now.Format(time.RFC3339)
@@ -741,13 +841,16 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		switch skip {
 		case "is now a user memory":
 			r.user++
+			r.decide(f.path, PlanSkip, "")
 			continue
 		case "is now empty":
 			r.empty++
+			r.decide(f.path, PlanSkip, "")
 			continue
 		}
 		if reason != "" {
 			r.fallback++
+			r.decide(f.path, PlanFallback, "")
 			r.details = append(r.details, fmt.Sprintf("fallback: %s (%s)", base, reason))
 			fallbacks = append(fallbacks, FileSource{Path: f.path, Kind: KindMemory, Agent: root.Agent, Project: root.Project})
 			continue
@@ -803,10 +906,12 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 					e.Hash, e.Conflict, e.Updated = f.hash, "", now.Format(time.RFC3339)
 				}
 				r.unchanged++
+				r.decide(f.path, PlanUnchanged, e.Entry)
 				continue
 			}
 			if e.Hash == f.hash {
 				r.conflicts++
+				r.decide(f.path, PlanConflict, e.Entry)
 				r.details = append(r.details, fmt.Sprintf("conflict (unresolved): %s and %s differ: %s. Merge by hand with kb update, then run this scan with --accept-conflicts", base, e.Entry, e.Conflict))
 				continue
 			}
@@ -818,6 +923,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		forced := o.Force && e != nil && e.Entry == "" && e.Conflict == ""
 		if e != nil && e.Hash == f.hash && !forced {
 			r.unchanged++
+			r.decide(f.path, PlanUnchanged, e.Entry)
 			continue
 		}
 		// The memory type recorded with the source: the one its entry was
@@ -847,6 +953,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 				// source would put, say, a project fact into a delivered
 				// rule. Accepting the conflict does not lift this.
 				r.conflicts++
+				r.decide(f.path, PlanConflict, e.Entry)
 				msg := fmt.Sprintf("the memory is now a %s, but its entry is a %s", t.Type, n.TypeKey)
 				r.details = append(r.details, fmt.Sprintf("conflict: %s: %s; %s was left as it is. Deprecate it and the memory imports as a new entry, or keep both as they are", base, msg, e.Entry))
 				if e.Type != "" {
@@ -861,6 +968,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		if e != nil && e.Entry != "" {
 			if o.DryRun {
 				r.updated++
+				r.decide(f.path, PlanUpdate, e.Entry)
 				continue
 			}
 			n, _, err := s.Update(kb.UpdateInput{
@@ -873,14 +981,17 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			switch {
 			case errors.As(err, &conflict):
 				r.conflicts++
+				r.decide(f.path, PlanConflict, e.Entry)
 				r.details = append(r.details, fmt.Sprintf("conflict: %s changed, but %s was edited since the last import (revision %d, imported %d): merge by hand with kb update, then run this scan with --accept-conflicts", base, e.Entry, conflict.Got, conflict.Want))
 				record(e.Outcome, e.Entry, e.Revision, "entry edited since the last import")
 			case err != nil:
 				r.conflicts++
+				r.decide(f.path, PlanConflict, e.Entry)
 				r.details = append(r.details, fmt.Sprintf("conflict: %s changed, but %s could not be updated: %v", base, e.Entry, err))
 				record(e.Outcome, e.Entry, e.Revision, err.Error())
 			default:
 				r.updated++
+				r.decide(f.path, PlanUpdate, n.ID)
 				record("imported", n.ID, n.Meta().Rev(), "")
 			}
 			continue
@@ -894,17 +1005,20 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			if st := loadState(s, f.path); st.Hash != "" {
 				if st.Hash == legacyHash(f.data) && !forced {
 					r.legacy++
+					r.decide(f.path, PlanUnchanged, "")
 					record("imported-by-model", "", 0, "")
 					continue
 				}
 				if forced {
 					// The model path honors --force itself.
 					r.fallback++
+					r.decide(f.path, PlanFallback, "")
 					r.details = append(r.details, fmt.Sprintf("fallback: %s (forced re-import through the model, which imported it earlier)", base))
 					fallbacks = append(fallbacks, FileSource{Path: f.path, Kind: KindMemory, Agent: root.Agent, Project: root.Project})
 					continue
 				}
 				r.fallback++
+				r.decide(f.path, PlanFallback, "")
 				r.details = append(r.details, fmt.Sprintf("fallback: %s (changed since the model imported it; its entries are not linked to it)", base))
 				fallbacks = append(fallbacks, FileSource{Path: f.path, Kind: KindMemory, Agent: root.Agent, Project: root.Project})
 				continue
@@ -914,11 +1028,13 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		// A new source.
 		if ms := s.DocCoverage(projectOr(s, root.Project), title+" "+desc); len(ms) > 0 && ms[0].Coverage >= kb.DocWarnCoverage {
 			r.documented++
+			r.decide(f.path, PlanImport, "") // recorded as documented by the scan
 			record("documented", "", 0, "")
 			continue
 		}
 		if o.DryRun {
 			r.imported++
+			r.decide(f.path, PlanImport, "")
 			continue
 		}
 		res, err := s.Add(kb.AddInput{
@@ -931,17 +1047,21 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		switch {
 		case errors.As(err, &dup):
 			r.duplicate++
+			r.decide(f.path, PlanImport, "")
 			r.details = append(r.details, fmt.Sprintf("already known: %s says what %s does", base, dup.Match.ID))
 			record("duplicate", "", 0, "")
 		case errors.As(err, &documented):
 			r.documented++
+			r.decide(f.path, PlanImport, "")
 			record("documented", "", 0, "")
 		case err != nil:
 			// Not recorded: the next scan tries again.
 			r.errors++
+			r.decide(f.path, PlanError, "")
 			r.details = append(r.details, fmt.Sprintf("error: %s: %v", base, err))
 		default:
 			r.imported++
+			r.decide(f.path, PlanImport, res.Node.ID)
 			record("imported", res.Node.ID, res.Node.Meta().Rev(), "")
 		}
 	}
@@ -951,12 +1071,23 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 	if !complete {
 		if len(gone) > 0 {
 			r.details = append(r.details, "the directory was not read completely: deleted sources were not checked")
+			for _, key := range sortedKeysOf(gone) {
+				if e := gone[key]; e.Entry != "" && !movedFrom[key] && !ambiguous[key] {
+					r.decide(key, PlanDeferred, e.Entry)
+				}
+			}
 		}
 		return r, fallbacks
 	}
 	for _, key := range sortedKeysOf(gone) {
 		e, ok := gone[key]
-		if !ok || ambiguous[key] {
+		if !ok {
+			continue
+		}
+		if ambiguous[key] {
+			if e.Entry != "" {
+				r.decide(key, PlanAmbiguous, e.Entry)
+			}
 			continue
 		}
 		if e.Entry == "" {
@@ -984,6 +1115,11 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			continue
 		}
 		r.missing++
+		if e.Missing == "" {
+			r.decide(key, PlanDeleted, e.Entry)
+		} else {
+			r.decide(key, PlanDeletedFlagged, e.Entry)
+		}
 		if e.Missing == "" && !o.DryRun {
 			e.Missing, e.MissingChecks, e.MissingRevision = now.Format(time.RFC3339), len(n.Meta().Verified), n.Meta().Rev()
 		}
@@ -1056,4 +1192,49 @@ func ScanMemories(s *kb.Store, which string, o ImportOptions) []string {
 		report = append(report, "no files found")
 	}
 	return report
+}
+
+func (p *MemoryPlan) add(r RootPlan) {
+	if p != nil {
+		p.Roots = append(p.Roots, r)
+	}
+}
+
+// planFallbacks adds to the files the model path reads what its import
+// decides first: the decision ImportFile itself makes.
+func planFallbacks(s *kb.Store, files []FilePlan, fallbacks []FileSource, o ImportOptions) []FilePlan {
+	byPath := map[string]FileSource{}
+	for _, f := range fallbacks {
+		byPath[f.Path] = f
+	}
+	out := append([]FilePlan(nil), files...)
+	for i, f := range out {
+		if src, ok := byPath[f.Path]; ok && f.Decision == PlanFallback {
+			if p, err := planFile(s, src, o); err != nil {
+				out[i].Decision = PlanError
+			} else {
+				out[i].Fallback = p.decision
+			}
+		}
+	}
+	return out
+}
+
+// lastImport is the latest import recorded for a directory's files: in the
+// ledger, or by the model path for the files it reads.
+func lastImport(s *kb.Store, l *ledger, dir string, fallbacks []FileSource) string {
+	last := ""
+	for _, e := range l.Sources {
+		if e.Adapter == AdapterClaudeMemory && e.Root == dir && e.Updated > last {
+			last = e.Updated
+		}
+	}
+	for _, f := range fallbacks {
+		if key, err := f.key(); err == nil {
+			if st := loadState(s, key); st.Hash != "" && st.Updated > last {
+				last = st.Updated
+			}
+		}
+	}
+	return last
 }

@@ -31,6 +31,10 @@ type App struct {
 	// scanErrors: what a memory scan reported it could not import. It
 	// reports them and goes on, so they are not an error of the command.
 	scanErrors []string
+	// runPath, runUpto: the transcript a background job read, and for a
+	// compaction summary how far into it the summary stood for.
+	runPath string
+	runUpto int64
 }
 
 const usage = `kb - shared, cross-checked knowledge for coding agents (agent-kb)
@@ -1005,6 +1009,9 @@ func (a *App) cmdExtract(args []string) error {
 		if err != nil {
 			actor = kb.Actor{Producer: "claude-code"}
 		}
+		if abs, err := filepath.Abs(covers); err == nil {
+			a.runPath, a.runUpto = abs, int64(upto)
+		}
 		res, err := extract.RunSummary(s, extract.SummaryOptions{
 			QueuedSummary: extract.QueuedSummary{File: summaryFile, Session: o.SessionID, Transcript: covers, Upto: int64(upto), N: compactionN},
 			Actor:         actor, Command: command, DryRun: o.DryRun, Out: a.Stderr,
@@ -1027,6 +1034,9 @@ func (a *App) cmdExtract(args []string) error {
 	}
 	if o.Source == "" {
 		o.Source = guessSource(o.Path)
+	}
+	if abs, err := filepath.Abs(o.Path); err == nil {
+		a.runPath = abs
 	}
 	if o.Actor, err = a.actor(); err != nil {
 		if o.Source == "codex" {
@@ -1116,7 +1126,7 @@ func (a *App) recordRun(label string, err error) {
 	if label != "" {
 		r.Label = label
 	} else {
-		r.Errors = a.scanErrors
+		r.Errors, r.Path, r.Upto = a.scanErrors, a.runPath, a.runUpto
 	}
 	if err != nil {
 		r.Failed, r.Error = true, err.Error()

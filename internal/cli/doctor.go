@@ -66,8 +66,16 @@ func diagnose(s *kb.Store) *doctorReport {
 	if run, ok := runs["sync"]; ok {
 		r.Sync.LastBackgroundSync = &run
 	}
-	// A session is captured by the hooks of the repository it ran in.
-	sr := extract.DiagnoseSources(s, extract.SourceCheck{HooksAt: func(repo string) map[string]bool { return install.EffectiveClaudeHooks(repo).Hooks }})
+	// A session is captured by the hooks of the directory it started in,
+	// when they feed this store: a kb hook run there uses the store that
+	// discovery selects there.
+	sr := extract.DiagnoseSources(s, extract.SourceCheck{
+		HooksAt: func(dir string) map[string]bool { return install.EffectiveClaudeHooks(dir).Hooks },
+		Feeds: func(dir string) bool {
+			t, err := kb.DiscoverReadOnlyAt("", dir)
+			return err == nil && kb.RealPath(t.Dir) == kb.RealPath(s.Dir)
+		},
+	})
 	r.Sources, r.SourcesElsewhere = sr.Sources, sr.Elsewhere
 
 	r.Problems = append(r.Problems, storeProblems(r)...)
@@ -115,15 +123,22 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		add("not in a git repository: nothing here is versioned or shared, and changes made where it was copied from never arrive",
 			"git -C "+displayDir(s.Dir)+" init && git -C "+displayDir(s.Dir)+" remote add origin <url> && kb sync")
 	case kb.SyncLocalOnly:
-		add("no git remote: the knowledge stays on this machine (it is not synchronized anywhere)", "git -C "+displayDir(top)+" remote add origin <url> && kb sync")
+		fix := "git -C " + displayDir(top) + " remote add origin <url> && kb sync"
+		if h.LocalUpstream != "" {
+			// kb sync follows the branch's upstream, here a local branch:
+			// it would push nothing to the new remote.
+			fix = fmt.Sprintf("git -C %s remote add origin <url> && git -C %s push -u origin %s", displayDir(top), displayDir(top), branchOr(h.Branch))
+		}
+		add("no git remote: the knowledge stays on this machine (it is not synchronized anywhere)", fix)
 	case kb.SyncNoUpstream:
 		branch := h.Branch
 		if branch == "" {
 			branch = "HEAD"
 		}
-		// kb sync sets the upstream only on a remote named origin.
+		// kb sync sets the upstream only on a remote named origin, and only
+		// when the branch tracks nothing (a local branch counts).
 		fix := "kb sync (pushes and sets the upstream)"
-		if h.Remote != "origin" {
+		if h.Remote != "origin" || h.LocalUpstream != "" {
 			fix = fmt.Sprintf("git -C %s push -u %s %s (kb sync then keeps it in step)", displayDir(top), h.Remote, branch)
 		}
 		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), fix)
@@ -348,4 +363,11 @@ func displayDir(p string) string {
 		}
 	}
 	return p
+}
+
+func branchOr(b string) string {
+	if b == "" {
+		return "HEAD"
+	}
+	return b
 }

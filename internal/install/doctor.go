@@ -348,13 +348,17 @@ func diagnoseClaude(s *kb.Store) AgentHealth {
 	// What a session started here gets, after Claude Code's settings
 	// precedence: hooks merge across levels, and disableAllHooks or
 	// allowManagedHooksOnly can turn them off.
-	eff := EffectiveClaudeHooks(repo)
+	here, err := os.Getwd()
+	if err != nil {
+		here = repo
+	}
+	eff := EffectiveClaudeHooks(here)
 	a.Hooks = sortedKeys(eff.Hooks)
 	a.Capture = captureOf(eff.Hooks)
 	a.HooksOff = eff.Off
 	if eff.Off != "" && len(eff.Configured) > 0 {
 		a.Problems = append(a.Problems, kb.Problem{Area: "agent", Subject: "claude-code",
-			Message: strings.Join(sortedKeys(eff.Configured), ", ") + " are configured, but " + eff.Off + ": sessions here get no rules at start and nothing is captured",
+			Message: strings.Join(eff.Suppressed(), ", ") + " configured, but " + eff.Off + missingEffect(eff.Suppressed()),
 			Fix:     eff.Fix})
 	}
 
@@ -647,31 +651,36 @@ type settingsLayer struct {
 	only    *bool // allowManagedHooksOnly, when a managed file sets it
 }
 
-// claudeLayers are the settings files a session started in repo reads,
-// lowest precedence first: user, project, local, then managed settings
-// and their drop-ins (Claude Code's own order). Files that do not exist or
+// claudeLayers are the settings files a session started in dir reads,
+// lowest precedence first: user, project, local, then managed settings and
+// their drop-ins (Claude Code's own order). Files that do not exist or
 // cannot be parsed are left out: Claude Code cannot use them either.
-func claudeLayers(repo string) []settingsLayer {
-	files := []struct {
+func claudeLayers(dir string) []settingsLayer {
+	type file struct {
 		path    string
 		managed bool
-	}{{filepath.Join(claudeDir(), "settings.json"), false}}
-	if repo != "" {
-		for _, f := range claudeRepoSettings(repo) {
-			files = append(files, struct {
-				path    string
-				managed bool
-			}{f, false})
+	}
+	files := []file{{filepath.Join(claudeDir(), "settings.json"), false}}
+	if dir != "" {
+		shared, locals := projectSettings(dir)
+		files = append(files, file{shared, false})
+		for _, l := range locals {
+			files = append(files, file{l, false})
 		}
 	}
-	dir := ManagedSettingsDir()
-	drop, _ := filepath.Glob(filepath.Join(dir, "managed-settings.d", "*.json"))
+	managed := ManagedSettingsDir()
+	// The drop-ins merge after managed-settings.json, in alphabetical
+	// order; hidden files and files not ending in .json are ignored.
+	var drop []string
+	entries, _ := os.ReadDir(filepath.Join(managed, "managed-settings.d"))
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(e.Name(), ".json") {
+			drop = append(drop, filepath.Join(managed, "managed-settings.d", e.Name()))
+		}
+	}
 	sort.Strings(drop)
-	for _, f := range append([]string{filepath.Join(dir, "managed-settings.json")}, drop...) {
-		files = append(files, struct {
-			path    string
-			managed bool
-		}{f, true})
+	for _, f := range append([]string{filepath.Join(managed, "managed-settings.json")}, drop...) {
+		files = append(files, file{f, true})
 	}
 	var out []settingsLayer
 	for _, f := range files {
@@ -696,6 +705,55 @@ func claudeLayers(repo string) []settingsLayer {
 	return out
 }
 
+// projectSettings are the project settings files a session started in dir
+// reads, as Claude Code's settings documentation describes them. The shared
+// .claude/settings.json is read from the start directory only. The local
+// file is read at the repository root (in a linked worktree, the main
+// checkout's root), lower in precedence an older local file left in the
+// start directory too; it stays with the shared file outside a git
+// repository, when the root is the home directory, on Windows, or when the
+// root, its .git or its .claude is not the user's own.
+func projectSettings(dir string) (shared string, locals []string) {
+	shared = filepath.Join(dir, ".claude", "settings.json")
+	start := filepath.Join(dir, ".claude", "settings.local.json")
+	root := localSettingsRoot(dir)
+	if root == "" || kb.RealPath(root) == kb.RealPath(dir) {
+		return shared, []string{start}
+	}
+	return shared, []string{start, filepath.Join(root, ".claude", "settings.local.json")}
+}
+
+// localSettingsRoot is where Claude Code keeps the local settings file of a
+// session started in dir: "" when it stays in dir.
+func localSettingsRoot(dir string) string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	top, err := kb.Git(dir, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" {
+		return ""
+	}
+	root := top
+	// A linked worktree's common git directory is the main checkout's .git.
+	if common, err := kb.Git(dir, "rev-parse", "--git-common-dir"); err == nil && common != "" {
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(dir, common)
+		}
+		if filepath.Base(common) == ".git" {
+			root = filepath.Dir(common)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && kb.RealPath(home) == kb.RealPath(root) {
+		return ""
+	}
+	for _, p := range []string{root, filepath.Join(root, ".git"), filepath.Join(root, ".claude")} {
+		if !ownedByUser(p) {
+			return ""
+		}
+	}
+	return root
+}
+
 // ClaudeHooks is what decides which kb hooks a Claude Code session runs.
 type ClaudeHooks struct {
 	Hooks      map[string]bool // kb hook events that run
@@ -705,18 +763,18 @@ type ClaudeHooks struct {
 }
 
 // EffectiveClaudeHooks applies Claude Code's settings precedence to the kb
-// hooks of a session started in repo ("" for a directory outside any
-// repository): hooks merge across levels; disableAllHooks takes the value
+// hooks of a session started in dir ("" for user and managed settings
+// only): hooks merge across levels; disableAllHooks takes the value
 // of the highest-precedence file that sets it, but set below managed
 // settings it cannot turn off managed hooks; managed allowManagedHooksOnly
 // turns off every other hook. Settings a file cannot hold (an MDM profile,
 // the Windows registry, server-managed settings, --settings) are not seen.
-func EffectiveClaudeHooks(repo string) ClaudeHooks {
+func EffectiveClaudeHooks(dir string) ClaudeHooks {
 	h := ClaudeHooks{Hooks: map[string]bool{}, Configured: map[string]bool{}}
 	// Both settings are scalars: the last file that sets one decides, so a
 	// later managed drop-in's false clears an earlier true.
 	var disable, managedDisable, onlyBy *settingsLayer
-	layers := claudeLayers(repo)
+	layers := claudeLayers(dir)
 	for i := range layers {
 		l := &layers[i]
 		for ev := range l.hooks {
@@ -760,8 +818,19 @@ func EffectiveClaudeHooks(repo string) ClaudeHooks {
 	case only != "":
 		h.Off, h.Fix = "allowManagedHooksOnly is true in "+display(only)+" (managed settings)", "ask whoever manages "+display(only)+" to allow these hooks, or to install kb's hooks in managed settings"
 	}
-	if h.Off != "" && len(h.Hooks) == len(h.Configured) {
+	if h.Off != "" && len(h.Suppressed()) == 0 {
 		h.Off, h.Fix = "", "" // nothing kb configured is turned off
 	}
 	return h
+}
+
+// Suppressed lists the kb hooks configured somewhere that do not run.
+func (h ClaudeHooks) Suppressed() []string {
+	var out []string
+	for _, ev := range sortedKeys(h.Configured) {
+		if !h.Hooks[ev] {
+			out = append(out, ev)
+		}
+	}
+	return out
 }

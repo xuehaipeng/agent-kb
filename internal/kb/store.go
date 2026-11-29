@@ -170,6 +170,10 @@ func DiscoverReadOnly(explicit string) (*Store, error) {
 	return discoverAt(explicit, wd, true)
 }
 
+// DiscoverReadOnlyAt is DiscoverReadOnly for another directory: the store a
+// kb command (a hook) run there would use, found without recording anything.
+func DiscoverReadOnlyAt(explicit, cwd string) (*Store, error) { return discoverAt(explicit, cwd, true) }
+
 // DiscoverAt resolves the knowledge base for cwd:
 //  1. an explicit root (--root or $KB_ROOT): a repo bundle or a hub;
 //  2. a repo bundle (<repo>/knowledge/kb.yaml) above cwd;

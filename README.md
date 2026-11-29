@@ -436,8 +436,12 @@ this machine:
   Hermes and Antigravity memory): for each one, the report gives:
   - where it was found (every root, for a source with several), and the
     adapter that reads it;
-  - for Claude Code transcripts, whether the repository each session ran in
-    captures it (`mixed` when some projects do and others don't);
+  - for Claude Code transcripts, whether a hook is confirmed to read each one
+    for this knowledge base (from the settings of the directory its session
+    started in, and only when kb there uses this store; a subagent's own
+    transcript is read by a scan only), `mixed` when some are and others not;
+  - for Claude Code memory, what a scan would decide for each file, from the
+    scan itself run as a plan (nothing written, no model called);
   - when content was last taken from it;
   - files never read, files it cannot read, and imported notes that were
     deleted while their entries still stand;

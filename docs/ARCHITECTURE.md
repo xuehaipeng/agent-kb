@@ -948,9 +948,37 @@ answers it in one report.
   replaces atomically are read as they are. Nothing is fetched: ahead and
   behind count commits touching the knowledge directory between local refs,
   as of the last fetch, whose time is reported. No model runs.
+- **Doctor asks the code that does the work.** Two earlier review rounds
+  kept finding doctor's own copies of import and scan rules drifting from
+  the real ones. So the Claude memory scan has a plan mode
+  (`PlanClaudeMemory`): the same scan, file by file, with nothing written,
+  no model called and no lock taken. It records each decision:
+  - unchanged, import, update;
+  - a one-to-one rename;
+  - the model path, with `ImportFile`'s own first decision (`planFile`);
+  - skipped on purpose;
+  - conflict, ambiguous;
+  - deleted, recorded or not yet;
+  - deletion check deferred because the directory was not read completely.
+
+  Doctor reports those decisions. Transcripts are found and routed by the
+  code the scan uses (`DiscoverTranscripts`, the scoper), and extraction's
+  resume rule is shared (`ReadFrom`).
 - **What runs, not what was recorded.** A Claude Code session's kb hooks
-  come from every settings file it reads (user, project, local, managed and
-  its `managed-settings.d/` drop-ins), after Claude Code's own precedence:
+  come from the settings files it reads, found from its start directory as
+  Claude Code's settings documentation describes:
+  - the shared `.claude/settings.json` from the start directory only (no
+    search of parent directories);
+  - `.claude/settings.local.json` at the repository root, or the main
+    checkout's root in a linked worktree, with an older local file left in
+    the start directory read below it;
+  - the local file stays in the start directory outside a git repository,
+    when the root is the home directory, on Windows, or when the root, its
+    `.git` or its `.claude` is not the user's own;
+  - user settings, managed settings, and the `managed-settings.d/` drop-ins
+    (`*.json`, hidden files ignored, merged in alphabetical order).
+
+  Then Claude Code's precedence applies:
   - hooks merge across levels;
   - `disableAllHooks` takes the value of the highest-precedence file that
     sets it (a project's `false` overrides a user's `true`);
@@ -958,7 +986,15 @@ answers it in one report.
   - managed `allowManagedHooksOnly` turns off every other hook.
 
   Settings no file holds (an MDM profile, the Windows registry,
-  server-managed settings, `--settings`) are not seen. The install record
+  server-managed settings, `--settings`) are not seen. When configured kb
+  hooks are turned off, the warning names what those hooks would have done,
+  not more (a managed SessionEnd still captures under a user-level
+  `disableAllHooks`).
+
+  A consequence for `kb install claude --repo`: it writes the hooks to the
+  repository root's `.claude/settings.json`, so a session started in a
+  subdirectory does not get them. Doctor shows this when run from that
+  subdirectory. The installer is unchanged. The install record
   says what should be there, and differences are reported both ways: a
   recorded hook removed by hand, and a capture hook present although manual
   capture was recorded. Capture mode follows the hooks that run: `full`
@@ -983,22 +1019,26 @@ answers it in one report.
     when extraction would resume at its end: a file now shorter than the
     recorded offset is read again from its start (one rule, `ReadFrom`,
     shared with extraction).
-  - A Claude Code session is captured by the hooks of the repository it ran
-    in, not of the directory doctor runs in: in a hub one project's sessions
-    can be captured and another's not (`mixed`). Memory is captured when a
-    session anywhere the store's sessions run gets a SessionEnd hook, because
-    that hook scans every memory directory.
-  - A failed compaction-summary job is reported with the transcript it stood
-    for, and whether that transcript still awaits capture.
-  - A Claude memory file is compared with the import ledger's hash. A topic
-    that became a user note or empty after it was imported still counts: its
-    entry stays, and the scan flags a conflict for it. A note the model
-    imported is compared with the hash its import records
-    (`sourceContent`, shared with the import).
-  - A note the ledger knows that is gone while its entry still stands is
-    reported with that entry, as the scan would flag it. A note renamed is
-    not a deletion, and a directory that is gone is still reported from the
-    ledger.
+  - A Claude Code transcript is hook-captured only when doctor can confirm
+    a hook reads it for this store. A capture hook (PreCompact, SessionEnd)
+    must run for a session started in that session's directory. The hook
+    must feed this store: store discovery from that directory selects it (a
+    repository with its own bundle feeds that bundle). And the transcript
+    must be the session's main one: hooks read `transcript_path`, so a
+    subagent's own transcript under `subagents/` is read by a scan only.
+    Anything else is reported as needing a scan or as disabled, and a source
+    with some of each is `mixed`.
+  - Memory is captured when a SessionEnd hook that feeds this store runs
+    somewhere the store's sessions start, because that hook scans every
+    memory directory.
+  - A failed compaction-summary job records the transcript it stood for
+    and the compaction boundary. It is reported with whether that
+    transcript has been read past the boundary since.
+  - Claude memory comes from the scan plan. A deletion the scan has not
+    recorded yet is advised as "scan first, then verify or deprecate". A
+    check made before the scan records the deletion would not count as one
+    made after it, so it would be asked for again. A directory that is gone
+    is still reported, from the ledger.
   - A Codex session (§2.10) is one unit, read from its newest summary in
     either store and compared with the hash recorded for the session. A
     session that ran outside every project here is counted, not imported.
@@ -1029,9 +1069,11 @@ answers it in one report.
   be running.
 - **No remote is not synchronized.** The sync mode is `local_only` (git, no
   remote), `git_no_upstream`, `git_synced` or `snapshot`. `git_synced` needs
-  a configured remote and a remote-tracking upstream: a branch tracking
-  another local branch shares nothing. The last fetch is the upstream's: a
-  FETCH_HEAD counts only when it lists a fetch from the upstream's remote,
+  a configured remote and a remote-tracking upstream. A branch tracking
+  another local branch shares nothing, and is repaired with an explicit
+  `git push -u` (`kb sync` follows the local upstream). The last fetch is
+  the upstream's: a FETCH_HEAD counts only when it lists the upstream
+  branch fetched from the upstream's remote,
   else the remote-tracking ref's own history says when it last moved, and
   when neither does, doctor says the fetch time is not known. The repair for
   a missing upstream names the remote found (`kb sync` sets the upstream on

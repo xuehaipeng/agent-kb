@@ -83,6 +83,9 @@ type ImportOptions struct {
 	// AcceptConflicts settles import conflicts after a merge by hand: the
 	// entries as they are now become the baseline for their sources.
 	AcceptConflicts bool
+	// Plan: run the Claude memory scan as a plan (PlanClaudeMemory) and
+	// collect its decisions here.
+	Plan *MemoryPlan
 	// Settings names extra Claude Code settings files to read for a memory
 	// directory override (what a session got through --settings).
 	Settings []string
@@ -131,10 +134,11 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 	}
 	// The whole file, always: what is hashed is what the file says, so a
 	// change anywhere in it is seen, however long the file is.
-	content, hash, err := sourceContent(src)
+	p, err := planFile(s, src, o)
 	if err != nil {
 		return nil, err
 	}
+	content, hash, key, st := p.content, p.hash, p.key, p.st
 	// The source's own date, not the time of this import: the date it
 	// records about itself, or else its modification time.
 	sourceDate, basis := src.Date.UTC(), kb.BasisSourceUpdatedAt
@@ -144,15 +148,10 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 			sourceDate = st.ModTime().UTC()
 		}
 	}
-	key, err := src.key()
-	if err != nil {
-		return nil, err
-	}
-	st := loadState(s, key)
 	// A project-filtered run only takes part of the file, so it neither
 	// skips on, nor records, the content hash.
 	filtered := len(o.Projects) > 0
-	if !o.Force && !filtered && st.Hash == hash {
+	if p.decision == FileUnchanged {
 		res.Skipped = skipUnchanged
 		return res, nil
 	}
@@ -348,6 +347,46 @@ func ImportFile(s *kb.Store, src FileSource, o ImportOptions) (*Result, error) {
 // importContent is what an import reads from a file: all of it, without
 // kb's own managed blocks (pointer, delivered rules), which are never
 // imported back.
+// What a whole-file import decides first, before any model is called.
+const (
+	FileUnchanged = "unchanged" // imported before, as it is now: skipped
+	FileImport    = "import"    // never imported
+	FileChanged   = "changed"   // imported before, changed since
+	FileTooLarge  = "too-large" // larger than one import sends: pending
+)
+
+// filePlan is the start of an import: what it reads, where its record is,
+// and what it decides from them. ImportFile acts on it; kb doctor reports
+// it.
+type filePlan struct {
+	content, hash, key string
+	st                 state
+	decision           string
+}
+
+func planFile(s *kb.Store, src FileSource, o ImportOptions) (filePlan, error) {
+	content, hash, err := sourceContent(src)
+	if err != nil {
+		return filePlan{}, err
+	}
+	key, err := src.key()
+	if err != nil {
+		return filePlan{}, err
+	}
+	p := filePlan{content: content, hash: hash, key: key, st: loadState(s, key)}
+	switch {
+	case !o.Force && len(o.Projects) == 0 && p.st.Hash == hash:
+		p.decision = FileUnchanged
+	case len(content) > maxImportBytes:
+		p.decision = FileTooLarge
+	case p.st.Hash == "":
+		p.decision = FileImport
+	default:
+		p.decision = FileChanged
+	}
+	return p, nil
+}
+
 // sourceContent is what an import of src reads, and the hash it records
 // for it. kb doctor compares the same hash to tell a changed source.
 func sourceContent(src FileSource) (content, hash string, err error) {

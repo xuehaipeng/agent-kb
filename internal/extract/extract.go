@@ -785,10 +785,6 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 		o.Days = 3
 	}
 	cutoff := time.Now().Add(-time.Duration(o.Days) * 24 * time.Hour)
-	repo := s.GitTop()
-	if repo == "" {
-		repo = s.CodeRoot
-	}
 	var files []string
 	found, _ := DiscoverTranscripts(o.Source, root)
 	for _, f := range found {
@@ -797,20 +793,21 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 		}
 	}
 	var report []string
+	scope := scopeOf(s)
 	for _, f := range files {
 		tr, err := ReadMeta(f)
 		if err != nil || tr.CWD == "" {
 			continue
 		}
+		// Route each session to the project of the repository it ran in
+		// (kb doctor routes the same way). Each run gets a store of its
+		// own: a store caches the entries it has read.
+		if !scope.of(tr.CWD).in {
+			continue
+		}
 		target := s
 		if s.Hub {
-			// Route each session to the project of the repo it ran in.
 			target = s.ForDir(tr.CWD)
-			if target.Project == "" {
-				continue
-			}
-		} else if !within(repo, tr.CWD) {
-			continue
 		}
 		label := filepath.Base(f)
 		if target.Project != "" {
@@ -829,7 +826,7 @@ func Scan(s *kb.Store, o ScanOptions) ([]string, error) {
 		}
 	}
 	if len(report) == 0 {
-		where := repo
+		where := repoOf(s)
 		if s.Hub {
 			where = "any hub project"
 		}
@@ -850,15 +847,29 @@ func DiscoverTranscripts(source, root string) (files []string, unreadable map[st
 		}
 	}
 	unreadable = map[string]error{}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	// A root that is a symbolic link (a session store moved to another
+	// disk) is followed. Paths are reported under the root as configured,
+	// which is how the hooks name them and how their read positions are
+	// recorded.
+	walk := root
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		walk = real
+	}
+	under := func(p string) string {
+		if rel, err := filepath.Rel(walk, p); err == nil {
+			return filepath.Join(root, rel)
+		}
+		return p
+	}
+	_ = filepath.WalkDir(walk, func(p string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
-			if p != root || !errors.Is(err, fs.ErrNotExist) {
-				unreadable[p] = err
+			if p != walk || !errors.Is(err, fs.ErrNotExist) {
+				unreadable[under(p)] = err
 			}
 			return nil
 		case !d.IsDir() && match(d.Name()):
-			files = append(files, p)
+			files = append(files, under(p))
 		}
 		return nil
 	})
