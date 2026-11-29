@@ -121,13 +121,13 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 	switch h.Mode {
 	case kb.SyncSnapshot:
 		add("not in a git repository: nothing here is versioned or shared, and changes made where it was copied from never arrive",
-			"git -C "+displayDir(s.Dir)+" init && git -C "+displayDir(s.Dir)+" remote add origin <url> && kb sync")
+			"git -C "+kb.ShellPath(s.Dir)+" init && git -C "+kb.ShellPath(s.Dir)+" remote add origin <url> && kb sync")
 	case kb.SyncLocalOnly:
-		fix := "git -C " + displayDir(top) + " remote add origin <url> && kb sync"
+		fix := "git -C " + kb.ShellPath(top) + " remote add origin <url> && kb sync"
 		if h.LocalUpstream != "" {
 			// kb sync follows the branch's upstream, here a local branch:
 			// it would push nothing to the new remote.
-			fix = fmt.Sprintf("git -C %s remote add origin <url> && git -C %s push -u origin %s", displayDir(top), displayDir(top), branchOr(h.Branch))
+			fix = fmt.Sprintf("git -C %s remote add origin <url> && git -C %s push -u origin %s", kb.ShellPath(top), kb.ShellPath(top), kb.ShellWord(branchOr(h.Branch)))
 		}
 		add("no git remote: the knowledge stays on this machine (it is not synchronized anywhere)", fix)
 	case kb.SyncNoUpstream:
@@ -139,7 +139,7 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		// when the branch tracks nothing (a local branch counts).
 		fix := "kb sync (pushes and sets the upstream)"
 		if h.Remote != "origin" || h.LocalUpstream != "" {
-			fix = fmt.Sprintf("git -C %s push -u %s %s (kb sync then keeps it in step)", displayDir(top), h.Remote, branch)
+			fix = fmt.Sprintf("git -C %s push -u %s %s (kb sync then keeps it in step)", kb.ShellPath(top), kb.ShellWord(h.Remote), kb.ShellWord(branch))
 		}
 		add(fmt.Sprintf("remote '%s' is set, but %s tracks no remote branch: nothing has been pushed or pulled", h.Remote, branch), fix)
 	case kb.SyncGit:
@@ -149,7 +149,11 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		}
 		if h.UntrackedFetch != "" {
 			add(fmt.Sprintf("a fetch by URL brought commit %s of %s, which %s does not have: ahead and behind are counted without it", h.UntrackedFetch, h.Upstream, h.Upstream),
-				fmt.Sprintf("git -C %s fetch %s (updates %s), or kb sync", displayDir(top), h.Remote, h.Upstream))
+				fmt.Sprintf("git -C %s fetch %s (updates %s), or kb sync", kb.ShellPath(top), kb.ShellWord(h.Remote), h.Upstream))
+		}
+		if h.RewoundFetch != "" {
+			add(fmt.Sprintf("a fetch saw the remote's branch at commit %s, older than %s: it may have been rewound, so commits counted as shared may be gone from it", h.RewoundFetch, h.Upstream),
+				fmt.Sprintf("git -C %s fetch %s, then git -C %s log %s..HEAD (what the remote no longer has)", kb.ShellPath(top), kb.ShellWord(h.Remote), kb.ShellPath(top), h.Upstream))
 		}
 		if h.Behind > 0 {
 			add(fmt.Sprintf("%d commit(s) in %s are not merged here (%s)", h.Behind, h.Upstream, asOf), "kb sync")
@@ -265,6 +269,9 @@ func syncLine(h syncReport) string {
 		s = fmt.Sprintf("git, tracking %s: %d ahead, %d behind (%s; not fetched now)", h.Upstream, h.Ahead, h.Behind, asOf)
 		if h.UntrackedFetch != "" {
 			s += fmt.Sprintf("; a later fetch by URL brought %s, which %s does not have", h.UntrackedFetch, h.Upstream)
+		}
+		if h.RewoundFetch != "" {
+			s += fmt.Sprintf("; a later fetch saw the remote's branch at an older commit (%s)", h.RewoundFetch)
 		}
 	}
 	if h.Uncommitted > 0 {

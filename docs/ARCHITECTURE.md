@@ -475,7 +475,11 @@ and the revision the import last wrote.
   is merged by hand and settled with `--accept-conflicts <entry id>`.
   Acceptance covers what it names (an entry id, or a memory directory and
   everything in it) and nothing else, because one scan reads every
-  project's memory. A bare `--accept-conflicts` is refused.
+  project's memory. A bare `--accept-conflicts` is refused. It also covers
+  only the version of the note the conflict was recorded for: a note edited
+  again since keeps its conflict, and that new version is reported for
+  merging. Otherwise the newer edit would be marked as handled without
+  anyone having merged it.
 - Renamed file: recognised when exactly one new file carries a vanished
   source's content (or name). Several identical candidates are reported as
   ambiguous; nothing is imported or flagged for them.
@@ -687,8 +691,10 @@ settings also name is shared); otherwise the projects named must agree.
 **An owner change is not applied silently.** Sources are known by path. If
 files of a directory were imported into one project and the directory now
 belongs to another (a new mapping, or different evidence), the scan skips it
-and says so. `--accept-conflicts <that directory>` settles it, for that
-directory only: the files are imported anew
+and says so. `-p <new owner> --accept-conflicts <that directory>` settles it,
+for that directory only, and only while it still belongs to the project
+named (a mapping changed in between leaves it blocked): the files are
+imported anew
 for the new owner, and the earlier entries stay where they are, listed, for
 someone to retire. Mapping it back is the other way out.
 
@@ -1024,9 +1030,10 @@ answers it in one report.
     recorded offset is read again from its start (one rule, `ReadFrom`,
     shared with extraction).
   - A Claude Code transcript is hook-captured only when doctor can confirm
-    a hook reads it for this store (store discovery, which runs git, is
+    a hook reads it for this store. Store discovery runs git, so it is
     asked once per directory for a report, however many sessions started
-    there). A capture hook (PreCompact, SessionEnd)
+    there. It is keyed by the path as given, because discovery walks up that
+    path, so a symbolic link and its target can select different stores. A capture hook (PreCompact, SessionEnd)
     must run for a session started in that session's directory. The hook
     must feed this store: store discovery from that directory selects it (a
     repository with its own bundle feeds that bundle). And the transcript
@@ -1040,7 +1047,10 @@ answers it in one report.
   - A failed compaction-summary job records the transcript it stood for
     and the compaction boundary. It is reported with whether that
     transcript has been read past the boundary since.
-  - Claude memory comes from the scan plan. A deletion the scan has not
+  - Claude memory comes from the scan plan. A plan follows a rename the
+    way the scan does (the record moves to the new name in memory), so what
+    the scan decides next for the file (an update, a conflict) is in the
+    plan too. A deletion the scan has not
     recorded yet is advised as "scan first, then verify or deprecate". A
     check made before the scan records the deletion would not count as one
     made after it, so it would be asked for again. A directory that is gone
@@ -1083,18 +1093,27 @@ answers it in one report.
   a configured remote and a remote-tracking upstream. A branch tracking
   another local branch shares nothing, and is repaired with an explicit
   `git push -u` (`kb sync` follows the local upstream). The last fetch is
-  the upstream's. A FETCH_HEAD counts only when it lists the upstream branch
-  fetched from the upstream's remote at the tracking ref's own commit. A
-  fetch by URL (`git fetch <url> main`) writes the same line without moving
-  the tracking ref. When that brought a commit the tracking ref lacks,
-  doctor says so: ahead and behind are counted without it. Otherwise the
+  the upstream's. FETCH_HEAD's last line for the upstream branch from the
+  upstream's remote is the latest look at it (`git fetch --append` adds
+  lines at the end). Its time counts only when that line is the tracking
+  ref's own commit. A fetch by URL (`git fetch <url> main`) writes the same
+  line without moving the tracking ref, and two cases are reported:
+  - a commit the tracking ref lacks: ahead and behind are counted without
+    it;
+  - an older commit than the tracking ref's, seen after the ref last moved
+    or in an order that cannot be told: the remote's branch may have been
+    rewound. Otherwise the
   remote-tracking ref's own history says when it last moved, and
   when neither does, doctor says the fetch time is not known. The repair for
   a missing upstream names the remote found (`kb sync` sets the upstream on
   `origin` only). `snapshot` means the knowledge directory is not in a git
   work tree, so nothing can update it or share from it. A snapshot exchange with a manifest (issue #11 item 4) should
   be reported here once it exists.
-- **Every problem names its fix**, a command where one exists. Unsupported
+- **Every problem names its fix**, a command where one exists. A path in a
+  printed command is written for the shell (`kb.ShellPath`): under the home
+  directory as `~/…` with the tilde outside the quotes, and quoted when the
+  shell would split or expand it. `kb extract` refuses stray arguments, so
+  a path split by the shell is never half acted on. Unsupported
   content has none yet, and the report says so. `--json` carries
   `version: 1`: fields may be added, and removing or redefining one bumps the
   version. The exit code is 0 whatever is found.

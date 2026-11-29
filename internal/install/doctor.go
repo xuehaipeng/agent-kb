@@ -285,7 +285,7 @@ func installCmd(agent, scope string) string {
 	if scope == "user" {
 		return "kb install " + agent + " --global"
 	}
-	return "cd " + display(scope) + " && kb install " + agent + " --repo"
+	return "cd " + kb.ShellPath(scope) + " && kb install " + agent + " --repo"
 }
 
 func display(p string) string {

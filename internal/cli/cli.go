@@ -951,14 +951,22 @@ func (a *App) cmdExtract(args []string) error {
 	f.list(&mapRoots, false, "memory scans: <directory>=<project>, record whose a shared memory directory is (local)", "map-root")
 	f.list(&settingsFiles, false, "memory scans: also read this Claude Code settings file (what --settings gave a session)", "settings")
 	f.boolean(&sources, "report the memory directories a scan sees, whose they are, and transcript retention", "sources")
-	if _, err := f.parse(args); err != nil {
+	pos, err := f.parse(args)
+	if err != nil {
 		return err
 	}
+
 	for _, v := range accept {
 		// A bare --accept-conflicts would take the next flag as its value.
 		if strings.HasPrefix(v, "-") || strings.TrimSpace(v) == "" {
 			return fmt.Errorf("--accept-conflicts names what to settle: a memory directory or an entry id (got %q); one scan covers every project, so nothing is settled without a name", v)
 		}
+	}
+	// Everything kb extract takes is a flag value: a stray word is most
+	// often half of a path with a space, which must not be dropped silently
+	// (the rest of the path would be acted on instead).
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected argument(s) %q: kb extract takes flags only (quote a path that contains spaces)", pos)
 	}
 	if thenSync {
 		defer func() {

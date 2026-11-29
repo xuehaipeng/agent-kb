@@ -214,7 +214,7 @@ func ClaudeMemoryRoots(s *kb.Store, o ImportOptions) []MemoryRoot {
 			continue
 		}
 		dir = expandHome(dir)
-		add(dir, "auto memory", ownerShared, "", "autoMemoryDirectory in "+displayPath(f)+" is shared by every project that runs with it: map it by hand with --map-root "+displayPath(dir)+"=<project>")
+		add(dir, "auto memory", ownerShared, "", "autoMemoryDirectory in "+displayPath(f)+" is shared by every project that runs with it: map it by hand with --map-root "+kb.ShellPath(dir)+"=<project>")
 	}
 	// 4. Subagent memory. Project and local scope live in a checkout and
 	// belong to its project. User scope spans projects: it is not turned
@@ -231,7 +231,7 @@ func ClaudeMemoryRoots(s *kb.Store, o ImportOptions) []MemoryRoot {
 	subs, _ := filepath.Glob(filepath.Join(claudeDir(), "agent-memory", "*"))
 	sort.Strings(subs)
 	for _, d := range subs {
-		add(d, "subagent memory (user)", ownerShared, "", "a user-level subagent's memory spans projects and is not imported as global knowledge on its own: map it by hand with --map-root "+displayPath(d)+"=<project or global>")
+		add(d, "subagent memory (user)", ownerShared, "", "a user-level subagent's memory spans projects and is not imported as global knowledge on its own: map it by hand with --map-root "+kb.ShellPath(d)+"=<project or global>")
 	}
 	// 5. Mappings made by hand for directories found nowhere else.
 	for _, dir := range sortedStrings(mapped.Roots) {
@@ -281,7 +281,7 @@ func weighOwners(s *kb.Store, dir string, cs []ownerClaim) (project string, ok b
 		}
 	}
 	sort.Strings(names)
-	return "", false, "several projects are named as its owner (" + strings.Join(names, ", ") + "): map it by hand with --map-root " + displayPath(dir) + "=<project>"
+	return "", false, "several projects are named as its owner (" + strings.Join(names, ", ") + "): map it by hand with --map-root " + kb.ShellPath(dir) + "=<project>"
 }
 
 func sortedStrings[V any](m map[string]V) []string {
@@ -300,7 +300,7 @@ func sortedStrings[V any](m map[string]V) []string {
 func claudeMemoryOwner(s *kb.Store, projectDir string) (project string, level int, why string) {
 	const none = "no project could be established for this directory: run kb inside its repository once, or map it by hand with --map-root"
 	const repo, elsewhere = "\x00repo", "\x00elsewhere"
-	mapIt := ": map it by hand with --map-root " + displayPath(filepath.Join(projectDir, "memory")) + "=<project>"
+	mapIt := ": map it by hand with --map-root " + kb.ShellPath(filepath.Join(projectDir, "memory")) + "=<project>"
 	projects := map[string]bool{}
 	byCWD := map[string]string{}
 	// Every transcript counts: the memory still there may come from any

@@ -155,7 +155,7 @@ type SourceCheck struct {
 type hookReader struct {
 	c     SourceCheck
 	seen  map[string]map[string]bool
-	store map[string]bool // real directory -> its hooks feed this store
+	store map[string]bool // directory as given -> its hooks feed this store
 }
 
 func (c SourceCheck) hooks() *hookReader {
@@ -178,11 +178,13 @@ func (r *hookReader) at(dir string) map[string]bool {
 
 // feeds reports whether a hook run in dir uses this store. Discovery runs
 // git, so it is asked once per directory however many sessions ran there.
+// Keyed by the path as given, not its target: discovery walks up the path
+// as given, so a symbolic link and its target can select different stores.
 func (r *hookReader) feeds(dir string) bool {
 	if r.c.Feeds == nil {
 		return true
 	}
-	key := kb.RealPath(dir)
+	key := filepath.Clean(dir)
 	if v, ok := r.store[key]; ok {
 		return v
 	}
@@ -518,7 +520,9 @@ func claudeMemorySources(s *kb.Store, c SourceCheck, capture string, last Backgr
 			then, now := projectOr(s, rp.Elsewhere), projectOr(s, root.Project)
 			h.Status = StatusBlocked
 			h.Detail = fmt.Sprintf("%d of its files were imported into %s, and the directory now belongs to %s: scans skip it until that is settled", len(rp.ElsewhereEntries), then, now)
-			h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory --accept-conflicts %s (imports this directory into %s; its entries in %s stay), or map it back: kb extract --map-root %s=%s", displayPath(root.Dir), now, then, displayPath(root.Dir), then)
+			// -p binds the move to the project promised here: if the
+			// directory's owner changes before this runs, it stays blocked.
+			h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory -p %s --accept-conflicts %s (imports this directory into %s; its entries in %s stay), or map it back: kb extract --map-root %s=%s", kb.ShellWord(now), kb.ShellPath(root.Dir), now, then, kb.ShellPath(root.Dir), kb.ShellWord(then))
 		case rp.Skipped != "":
 			// The scan does not open it; what it holds is counted here.
 			if n := markdownFiles(root.Dir); n > 0 {
@@ -544,6 +548,9 @@ func (h *SourceHealth) planned(f FilePlan) {
 	case PlanUnchanged:
 		h.Files++
 		h.Imported++
+		if f.Renamed {
+			h.Changed++ // the entry still names the old file until a scan follows the rename
+		}
 	case PlanImport:
 		h.Files++
 		h.NeverImported++
@@ -906,7 +913,7 @@ func finish(h *SourceHealth) {
 				why = why[:i]
 			}
 		}
-		add(fmt.Sprintf("%d file(s) not imported: %s", h.Files, why), "kb extract --map-root "+displayPath(h.Location)+"=<project>")
+		add(fmt.Sprintf("%d file(s) not imported: %s", h.Files, why), "kb extract --map-root "+kb.ShellPath(h.Location)+"=<project>")
 	case StatusDisabled:
 		if h.Kind == "transcripts" { // memory directories: one problem for all, see DiagnoseSources
 			where := "here"
