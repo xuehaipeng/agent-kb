@@ -412,9 +412,9 @@ func ImportClaudeMemory(s *kb.Store, o ImportOptions) []string {
 		// into the other one. Nothing moves on its own.
 		if was, entries := importedElsewhere(l, root); len(entries) > 0 {
 			then, now := projectOr(s, was), projectOr(s, root.Project)
-			if !o.AcceptConflicts {
-				report = append(report, fmt.Sprintf("%s: skipped (%d of its files were imported into %s, and the directory now belongs to %s; nothing is moved on its own: re-run with --accept-conflicts to import it into %s and leave the entries in %s as they are, or map it back with --map-root %s=%s)",
-					displayPath(root.Dir), len(entries), then, now, now, then, displayPath(root.Dir), then))
+			if !o.acceptsDir(root.Dir) {
+				report = append(report, fmt.Sprintf("%s: skipped (%d of its files were imported into %s, and the directory now belongs to %s; nothing is moved on its own: re-run with --accept-conflicts %s to import it into %s and leave the entries in %s as they are, or map it back with --map-root %s=%s)",
+					displayPath(root.Dir), len(entries), then, now, displayPath(root.Dir), now, then, displayPath(root.Dir), then))
 				plan.add(RootPlan{Root: root, Skipped: "imported into another project before", Elsewhere: then, ElsewhereEntries: entries})
 				continue
 			}
@@ -813,7 +813,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 				why = skip
 			}
 			switch {
-			case tracked.Conflict != "" && o.AcceptConflicts:
+			case tracked.Conflict != "" && o.accepts(root.Dir, tracked.Entry):
 				if !o.DryRun {
 					// The entry as merged by hand is the new baseline, so
 					// that a later edit of a source that is a single note
@@ -831,7 +831,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			default:
 				r.conflicts++
 				r.decide(f.path, PlanConflict, tracked.Entry)
-				r.details = append(r.details, fmt.Sprintf("conflict: %s can no longer be imported as one note (%s), so %s was left as it is. Update or deprecate it by hand, then run this scan with --accept-conflicts", base, why, tracked.Entry))
+				r.details = append(r.details, fmt.Sprintf("conflict: %s can no longer be imported as one note (%s), so %s was left as it is. Update or deprecate it by hand, then run this scan with --accept-conflicts %s", base, why, tracked.Entry, tracked.Entry))
 				if !o.DryRun {
 					tracked.Hash, tracked.Conflict, tracked.Missing, tracked.Updated = f.hash, "the source is no longer a single typed note: "+why, "", now.Format(time.RFC3339)
 				}
@@ -895,7 +895,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			e = nil
 		}
 		if e != nil && e.Conflict != "" {
-			if o.AcceptConflicts {
+			if o.accepts(root.Dir, e.Entry) {
 				// The entry as it is now is the baseline. Its imported type
 				// is kept: accepting never makes a later edit of a source
 				// of another type apply to it.
@@ -912,7 +912,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			if e.Hash == f.hash {
 				r.conflicts++
 				r.decide(f.path, PlanConflict, e.Entry)
-				r.details = append(r.details, fmt.Sprintf("conflict (unresolved): %s and %s differ: %s. Merge by hand with kb update, then run this scan with --accept-conflicts", base, e.Entry, e.Conflict))
+				r.details = append(r.details, fmt.Sprintf("conflict (unresolved): %s and %s differ: %s. Merge by hand with kb update, then run this scan with --accept-conflicts %s", base, e.Entry, e.Conflict, e.Entry))
 				continue
 			}
 		}
@@ -967,6 +967,13 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 		// A source that already became an entry: apply the edit to it.
 		if e != nil && e.Entry != "" {
 			if o.DryRun {
+				// The update checks that the entry is still the revision
+				// this import wrote: an entry edited since is a conflict.
+				if n, err := s.Get(e.Entry); err == nil && e.Revision != 0 && n.Meta().Rev() != e.Revision {
+					r.conflicts++
+					r.decide(f.path, PlanConflict, e.Entry)
+					continue
+				}
 				r.updated++
 				r.decide(f.path, PlanUpdate, e.Entry)
 				continue
@@ -982,7 +989,7 @@ func importMemoryRoot(s *kb.Store, l *ledger, root MemoryRoot, o ImportOptions, 
 			case errors.As(err, &conflict):
 				r.conflicts++
 				r.decide(f.path, PlanConflict, e.Entry)
-				r.details = append(r.details, fmt.Sprintf("conflict: %s changed, but %s was edited since the last import (revision %d, imported %d): merge by hand with kb update, then run this scan with --accept-conflicts", base, e.Entry, conflict.Got, conflict.Want))
+				r.details = append(r.details, fmt.Sprintf("conflict: %s changed, but %s was edited since the last import (revision %d, imported %d): merge by hand with kb update, then run this scan with --accept-conflicts %s", base, e.Entry, conflict.Got, conflict.Want, e.Entry))
 				record(e.Outcome, e.Entry, e.Revision, "entry edited since the last import")
 			case err != nil:
 				r.conflicts++

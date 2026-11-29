@@ -89,6 +89,10 @@ type SyncHealth struct {
 	// LocalUpstream: the local branch this branch tracks instead of a
 	// remote one (it shares nothing).
 	LocalUpstream string `json:"local_upstream,omitempty"`
+	// UntrackedFetch: a commit of the upstream branch that a fetch by URL
+	// brought and the remote-tracking ref lacks. Ahead and behind are
+	// counted against the tracking ref, so they leave it out.
+	UntrackedFetch string `json:"untracked_fetch,omitempty"`
 }
 
 // Sync reports how the knowledge is shared. It runs read-only git
@@ -142,54 +146,74 @@ func (s *Store) Sync() SyncHealth {
 		}
 	}
 	merge, _ := Git(top, "config", "--get", "branch."+h.Branch+".merge")
-	h.LastFetch = lastFetch(top, h.Remote, h.Upstream, strings.TrimPrefix(merge, "refs/heads/"))
+	h.LastFetch, h.UntrackedFetch = lastFetch(top, h.Remote, h.Upstream, strings.TrimPrefix(merge, "refs/heads/"))
 	return h
 }
 
-// lastFetch is when the upstream's remote was last fetched, or its
-// remote-tracking ref last moved (a clone writes no FETCH_HEAD). FETCH_HEAD
-// is rewritten by a fetch of any remote, so its time counts only when it
-// lists a fetch from the upstream's remote. The URL is compared here and
-// never reported.
-func lastFetch(top, remote, upstream, branch string) string {
-	var at time.Time
+// lastFetch is when the upstream was last brought up to date: when its
+// remote-tracking ref last moved (a clone writes no FETCH_HEAD), or when
+// FETCH_HEAD last recorded the upstream branch at the tracking ref's own
+// commit. FETCH_HEAD is rewritten by any fetch, and a fetch by URL ("git
+// fetch <url> main") writes the same line without moving the tracking ref:
+// its time counts only when its commit is the tracking ref's. When it
+// fetched a commit the tracking ref lacks, untracked is that commit. The URL
+// is compared here and never reported.
+func lastFetch(top, remote, upstream, branch string) (at string, untracked string) {
+	var when time.Time
 	url, _ := Git(top, "remote", "get-url", remote)
-	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil && url != "" {
+	tracking, _ := Git(top, "rev-parse", "--verify", "--quiet", "refs/remotes/"+upstream)
+	if p, err := Git(top, "rev-parse", "--git-path", "FETCH_HEAD"); err == nil && url != "" && tracking != "" {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(top, p)
 		}
-		if st, err := os.Stat(p); err == nil && fetchedFrom(p, url, branch) {
-			at = st.ModTime()
+		if st, err := os.Stat(p); err == nil {
+			switch commit := fetchedCommit(p, url, branch); {
+			case commit == "":
+			case commit == tracking:
+				when = st.ModTime()
+			default:
+				// Not the tracking ref's commit: newer unless the tracking
+				// ref already contains it.
+				if _, err := Git(top, "merge-base", "--is-ancestor", commit, tracking); err != nil {
+					untracked = commit
+					if len(untracked) > 12 {
+						untracked = untracked[:12]
+					}
+				}
+			}
 		}
 	}
 	if out, err := Git(top, "reflog", "show", "-n1", "--date=iso-strict", "--format=%gd", "refs/remotes/"+upstream); err == nil {
 		if i, j := strings.LastIndex(out, "@{"), strings.LastIndex(out, "}"); i >= 0 && j > i {
-			if t, err := time.Parse(time.RFC3339, out[i+2:j]); err == nil && t.After(at) {
-				at = t
+			if t, err := time.Parse(time.RFC3339, out[i+2:j]); err == nil && t.After(when) {
+				when = t
 			}
 		}
 	}
-	if at.IsZero() {
-		return ""
+	if !when.IsZero() {
+		at = when.UTC().Format(time.RFC3339)
 	}
-	return at.UTC().Format(time.RFC3339)
+	return at, untracked
 }
 
-// fetchedFrom reports whether a FETCH_HEAD lists the upstream branch as
-// fetched from url (git writes "branch '<name>' of <url>"): a fetch of
-// another branch of the same remote did not update the upstream.
-func fetchedFrom(fetchHead, url, branch string) bool {
+// fetchedCommit is the commit a FETCH_HEAD records for the upstream branch
+// fetched from url (git writes "<commit>\t...\tbranch '<name>' of <url>"),
+// or "" when it records none: a fetch of another branch or another remote
+// says nothing about the upstream.
+func fetchedCommit(fetchHead, url, branch string) string {
 	data, err := os.ReadFile(fetchHead)
 	if err != nil || branch == "" {
-		return false
+		return ""
 	}
 	want := "branch '" + branch + "' of " + fetchHeadURL(url)
 	for _, l := range strings.Split(string(data), "\n") {
 		if strings.HasSuffix(strings.TrimSpace(l), want) {
-			return true
+			if f := strings.Fields(l); len(f) > 0 {
+				return f[0]
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 // fetchHeadURL is a remote URL as git writes it into FETCH_HEAD: without

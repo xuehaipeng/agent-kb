@@ -472,7 +472,10 @@ and the revision the import last wrote.
 - Edited file: the same entry gets a new revision through a conditional
   `Store.Update`. If the entry was edited since the last import, that is a
   conflict: nothing is overwritten, and it is reported on every scan until it
-  is merged by hand and settled with `--accept-conflicts`.
+  is merged by hand and settled with `--accept-conflicts <entry id>`.
+  Acceptance covers what it names (an entry id, or a memory directory and
+  everything in it) and nothing else, because one scan reads every
+  project's memory. A bare `--accept-conflicts` is refused.
 - Renamed file: recognised when exactly one new file carries a vanished
   source's content (or name). Several identical candidates are reported as
   ambiguous; nothing is imported or flagged for them.
@@ -684,7 +687,8 @@ settings also name is shared); otherwise the projects named must agree.
 **An owner change is not applied silently.** Sources are known by path. If
 files of a directory were imported into one project and the directory now
 belongs to another (a new mapping, or different evidence), the scan skips it
-and says so. `--accept-conflicts` settles it: the files are imported anew
+and says so. `--accept-conflicts <that directory>` settles it, for that
+directory only: the files are imported anew
 for the new owner, and the earlier entries stay where they are, listed, for
 someone to retire. Mapping it back is the other way out.
 
@@ -1009,7 +1013,7 @@ answers it in one report.
   the hub. kb's hooks count whoever installed them: they find the store from
   the session's directory.
 - **One status per source**, the first that holds: `failed`, `unresolved`,
-  `blocked`, `disabled`, `unsupported`, `never_scanned`, `pending`,
+  `blocked`, `conflict`, `disabled`, `unsupported`, `never_scanned`, `pending`,
   `up_to_date`, `empty`, `absent`. Read state comes from the record each
   adapter keeps, compared the way the adapter compares it:
   - Transcripts are found the way a scan finds them, in every directory
@@ -1020,7 +1024,9 @@ answers it in one report.
     recorded offset is read again from its start (one rule, `ReadFrom`,
     shared with extraction).
   - A Claude Code transcript is hook-captured only when doctor can confirm
-    a hook reads it for this store. A capture hook (PreCompact, SessionEnd)
+    a hook reads it for this store (store discovery, which runs git, is
+    asked once per directory for a report, however many sessions started
+    there). A capture hook (PreCompact, SessionEnd)
     must run for a session started in that session's directory. The hook
     must feed this store: store discovery from that directory selects it (a
     repository with its own bundle feeds that bundle). And the transcript
@@ -1054,8 +1060,13 @@ answers it in one report.
   - `unsupported`: files under a source's roots that no adapter reads, or
     that are larger than one import takes (they stay pending until smaller).
   - `blocked`: a Claude memory directory imported into one project now
-    belongs to another. Every scan skips it until `--accept-conflicts` or a
-    mapping back settles it.
+    belongs to another. Every scan skips it until `--accept-conflicts <that
+    directory>` or a mapping back settles it.
+  - `conflict`: a source changed in a way the scan will not apply over its
+    entry. This includes an entry edited since its import, which the plan
+    sees by comparing the entry's revision with the one the import recorded,
+    as the update would. It is not up to date until the conflict is merged
+    and accepted by entry id.
   - `failed` means the last background job of that kind recorded a failure.
     A hook passes each job it starts its kind (`KB_BACKGROUND_RUN`), and
     the job records its own outcome in `.kb/background/<kind>.json` (local).
@@ -1072,9 +1083,12 @@ answers it in one report.
   a configured remote and a remote-tracking upstream. A branch tracking
   another local branch shares nothing, and is repaired with an explicit
   `git push -u` (`kb sync` follows the local upstream). The last fetch is
-  the upstream's: a FETCH_HEAD counts only when it lists the upstream
-  branch fetched from the upstream's remote,
-  else the remote-tracking ref's own history says when it last moved, and
+  the upstream's. A FETCH_HEAD counts only when it lists the upstream branch
+  fetched from the upstream's remote at the tracking ref's own commit. A
+  fetch by URL (`git fetch <url> main`) writes the same line without moving
+  the tracking ref. When that brought a commit the tracking ref lacks,
+  doctor says so: ahead and behind are counted without it. Otherwise the
+  remote-tracking ref's own history says when it last moved, and
   when neither does, doctor says the fetch time is not known. The repair for
   a missing upstream names the remote found (`kb sync` sets the upstream on
   `origin` only). `snapshot` means the knowledge directory is not in a git

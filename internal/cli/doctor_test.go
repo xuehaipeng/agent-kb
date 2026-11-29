@@ -722,7 +722,7 @@ func TestDoctorClaudeMemoryHeldBack(t *testing.T) {
 	if out := must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model"); !strings.Contains(out, "skipped") {
 		t.Fatalf("the scan was not blocked: %s", out)
 	}
-	must(t, "", "extract", "--scan", "claude-memory", "--accept-conflicts", "--cmd", "/nonexistent/model")
+	must(t, "", "extract", "--scan", "claude-memory", "--accept-conflicts", mem, "--cmd", "/nonexistent/model")
 	if m := source(doctorJSON(t)); m.Status == extract.StatusBlocked {
 		t.Fatalf("still blocked after the fix: %+v", m)
 	}

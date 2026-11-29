@@ -1163,7 +1163,7 @@ func TestClaudeMemoryDeterministicImport(t *testing.T) {
 		t.Fatalf("a conflict must keep being reported:\n%s", out)
 	}
 	os.Chdir(base)
-	if out := must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model", "--accept-conflicts"); strings.Contains(out, "conflict") {
+	if out := must(t, "", "extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model", "--accept-conflicts", ruleID); strings.Contains(out, "conflict") {
 		t.Fatalf("accepting conflicts:\n%s", out)
 	}
 	if out := scan("/nonexistent/model"); strings.Contains(out, "conflict") {
@@ -1349,7 +1349,7 @@ func TestClaudeMemoryIdentityEdgeCases(t *testing.T) {
 	// Merged by hand, then accepted: the merged revision is the new baseline.
 	os.Chdir(repo)
 	must(t, "codex", "update", ruleID, "-b", "Use structured fields for logs, and count every retry.", "-m", "merged the memory's new sections")
-	if out := scan("--accept-conflicts"); strings.Contains(out, "conflict") {
+	if out := scan("--accept-conflicts", ruleID); strings.Contains(out, "conflict") {
 		t.Fatalf("accepting:\n%s", out)
 	}
 	if out := scan(); strings.Contains(out, "conflict") || strings.Contains(out, "fallback") {
@@ -1380,7 +1380,7 @@ func TestClaudeMemoryIdentityEdgeCases(t *testing.T) {
 	if out := scan(); !strings.Contains(out, "the memory is now a feedback, but its entry is a fact") || strings.Contains(out, "1 updated") {
 		t.Fatalf("a second edit must not slip past the type conflict:\n%s", out)
 	}
-	scan("--accept-conflicts")
+	scan("--accept-conflicts", runbookID)
 	write("reference_runbook.md", topic("reference-runbook", "Incident runbook location", "feedback", "Always open the runbook first."))
 	if out := scan(); !strings.Contains(out, "the memory is now a feedback, but its entry is a fact") || strings.Contains(out, "1 updated") {
 		t.Fatalf("accepting must not let a later edit change a fact into a rule's text:\n%s", out)
@@ -2559,7 +2559,7 @@ func TestMemoryDiscoveryAndOwnership(t *testing.T) {
 	if got := must(t, "codex", "show", "kubedl/facts/shared-directory-note"); strings.Contains(got, "edited since") {
 		t.Errorf("the new owner's memory was written into the old owner's entry:\n%s", got)
 	}
-	out = scan("--accept-conflicts")
+	out = scan("--accept-conflicts", filepath.Join(shared, "memory"))
 	if !strings.Contains(out, "projects/work/memory [aiproxy]: 1 imported") || !strings.Contains(out, "its earlier imports into kubedl are no longer tied to it; these entries stay there until someone retires them: kubedl/facts/shared-directory-note") {
 		t.Errorf("settling an owner change by hand:\n%s", out)
 	}

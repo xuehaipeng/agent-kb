@@ -729,13 +729,15 @@ func localSettingsRoot(dir string) string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	top, err := kb.Git(dir, "rev-parse", "--show-toplevel")
-	if err != nil || top == "" {
+	// One git call for both: this runs once per session directory.
+	out, err := kb.Git(dir, "rev-parse", "--show-toplevel", "--git-common-dir")
+	lines := strings.Split(out, "\n")
+	if err != nil || len(lines) != 2 || lines[0] == "" {
 		return ""
 	}
-	root := top
+	root := lines[0]
 	// A linked worktree's common git directory is the main checkout's .git.
-	if common, err := kb.Git(dir, "rev-parse", "--git-common-dir"); err == nil && common != "" {
+	if common := lines[1]; common != "" {
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(dir, common)
 		}

@@ -783,3 +783,179 @@ func TestDoctorRound3ManagedDropInsAndWarning(t *testing.T) {
 		t.Fatalf("warning: %+v\n%s", p, r.dump())
 	}
 }
+
+// --- the review of merged #17 (fourth round) ---
+
+// acceptArg is what a printed fix names after --accept-conflicts.
+func acceptArg(t *testing.T, fix string) string {
+	t.Helper()
+	f := strings.Fields(fix)
+	for i, w := range f {
+		if w == "--accept-conflicts" && i+1 < len(f) {
+			return f[i+1]
+		}
+	}
+	t.Fatalf("no --accept-conflicts <name> in %q", fix)
+	return ""
+}
+
+// P1: --accept-conflicts settles what it names, nothing else, and the
+// commands doctor and the scan print name it. P2: the plan sees a revision
+// conflict before the scan does, and a conflict is a status of its own.
+func TestDoctorRound4ScopedAccept(t *testing.T) {
+	base, home := hubEnv(t)
+	aiproxy := mkRemoteRepo(t, base, "aiproxy")
+	kubedl := mkRemoteRepo(t, base, "kubedl")
+	must(t, "", "hub", "init")
+	for _, repo := range []string{aiproxy, kubedl} {
+		os.Chdir(repo)
+		must(t, "claude-code", "add", "fact", "Seed fact for "+filepath.Base(repo), "-d", "so the project exists")
+	}
+	os.Chdir(base)
+	topic := func(dir, file, name, desc string) {
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, file), []byte("---\nname: "+name+"\ndescription: "+desc+"\ntype: project\n---\n\n"+desc+".\n"), 0o644)
+	}
+	one := filepath.Join(base, "mem-one")
+	two := filepath.Join(base, "mem-two")
+	topic(one, "project_one.md", "one", "Directory one deploys on Tuesdays")
+	topic(two, "project_two.md", "two", "Directory two queues per team")
+	scan := func(extra ...string) string {
+		t.Helper()
+		return must(t, "", append([]string{"extract", "--scan", "claude-memory", "--cmd", "/nonexistent/model"}, extra...)...)
+	}
+	must(t, "", "extract", "--map-root", one+"=kubedl")
+	must(t, "", "extract", "--map-root", two+"=aiproxy")
+	scan()
+	source := func(r *doctorReport, dir string) extract.SourceHealth {
+		t.Helper()
+		for _, s := range r.Sources {
+			if s.Location == dir || s.Location == kb.RealPath(dir) {
+				return s
+			}
+		}
+		t.Fatalf("no source %s\n%s", dir, r.dump())
+		return extract.SourceHealth{}
+	}
+
+	// Content conflicts in both: each entry edited by hand, each note edited.
+	ids := map[string]string{one: "kubedl/facts/directory-one-deploys-on-tuesdays", two: "aiproxy/facts/directory-two-queues-per-team"}
+	for dir, id := range ids {
+		must(t, "codex", "update", id, "-b", "Edited by hand.", "-m", "merged by hand")
+		topic(dir, filepath.Base(map[string]string{one: "project_one.md", two: "project_two.md"}[dir]), map[string]string{one: "one", two: "two"}[dir], "Edited note for "+filepath.Base(dir))
+	}
+	r := doctorJSON(t)
+	for dir, id := range ids {
+		m := source(r, dir)
+		if m.Status != extract.StatusConflict || m.Conflicts != 1 {
+			t.Fatalf("the plan must see the revision conflict before the scan (%s): %+v", dir, m)
+		}
+		var fix string
+		for _, p := range r.Problems {
+			if strings.Contains(p.Message, "in conflict") && strings.Contains(p.Message, id) {
+				fix = p.Fix
+			}
+		}
+		if acceptArg(t, fix) != id {
+			t.Fatalf("conflict fix for %s names %q", id, fix)
+		}
+	}
+	out := scan()
+	if !strings.Contains(out, "--accept-conflicts "+ids[one]) || !strings.Contains(out, "--accept-conflicts "+ids[two]) {
+		t.Fatalf("the scan must name what to accept:\n%s", out)
+	}
+	if m := source(doctorJSON(t), one); m.Status != extract.StatusConflict {
+		t.Fatalf("after the scan a conflict is still not up to date: %+v", m)
+	}
+	scan("--accept-conflicts", ids[one])
+	r = doctorJSON(t)
+	if m := source(r, one); m.Status == extract.StatusConflict {
+		t.Fatalf("the named conflict was not settled: %+v", m)
+	}
+	if m := source(r, two); m.Status != extract.StatusConflict {
+		t.Fatalf("a conflict that was not named was settled: %+v", m)
+	}
+	scan("--accept-conflicts", ids[two])
+	// The other kind of conflict: both notes turn into notes about the user,
+	// which the scan does not apply over their entries.
+	for dir := range ids {
+		name := map[string]string{one: "project_one.md", two: "project_two.md"}[dir]
+		os.WriteFile(filepath.Join(dir, name), []byte("---\nname: x\ndescription: The user prefers short PRs\ntype: user\n---\n\nShort PRs.\n"), 0o644)
+	}
+	scan()
+	scan("--accept-conflicts", ids[one])
+	r = doctorJSON(t)
+	if m := source(r, one); m.Status == extract.StatusConflict {
+		t.Fatalf("the named note-type conflict was not settled: %+v", m)
+	}
+	if m := source(r, two); m.Status != extract.StatusConflict {
+		t.Fatalf("a note-type conflict that was not named was settled: %+v", m)
+	}
+	scan("--accept-conflicts", ids[two])
+	topic(one, "project_one.md", "one", "Directory one deploys on Tuesdays and Thursdays")
+	topic(two, "project_two.md", "two", "Directory two queues per team and per tenant")
+	scan()
+
+	// Two directories moved to other projects: both blocked.
+	must(t, "", "extract", "--map-root", one+"=aiproxy")
+	must(t, "", "extract", "--map-root", two+"=kubedl")
+	r = doctorJSON(t)
+	var fix string
+	for _, p := range r.Problems {
+		if strings.Contains(p.Subject, "mem-one") && strings.Contains(p.Message, "imported into kubedl") {
+			fix = p.Fix
+		}
+	}
+	if source(r, one).Status != extract.StatusBlocked || source(r, two).Status != extract.StatusBlocked {
+		t.Fatalf("both blocked:\n%s", r.dump())
+	}
+	// Run the printed command, as printed.
+	scan("--accept-conflicts", acceptArg(t, fix))
+	r = doctorJSON(t)
+	if m := source(r, one); m.Status == extract.StatusBlocked {
+		t.Fatalf("the named directory is still blocked: %+v", m)
+	}
+	if m := source(r, two); m.Status != extract.StatusBlocked {
+		t.Fatalf("a directory that was not named was moved: %+v", m)
+	}
+	if out := scan(); !strings.Contains(out, "mem-two: skipped") || !strings.Contains(out, "mem-two to import it into kubedl") {
+		t.Fatalf("the scan must keep the other directory blocked and name it:\n%s", out)
+	}
+	// A bare --accept-conflicts names nothing: refused, not taken as "all"
+	// (nor allowed to swallow the next flag).
+	if _, errs, code := kbRun(t, "", "", "extract", "--scan", "claude-memory", "--accept-conflicts", "--cmd", "/nonexistent/model"); code == 0 || !strings.Contains(errs, "names what to settle") {
+		t.Fatalf("a bare --accept-conflicts: %d %s", code, errs)
+	}
+	_ = home
+}
+
+// P2: a fetch by URL writes the upstream branch's line into FETCH_HEAD
+// without moving the tracking ref: it is not credited to it.
+func TestDoctorRound4FetchByURL(t *testing.T) {
+	_, home := hubEnv(t)
+	must(t, "", "hub", "init")
+	hub := filepath.Join(home, ".kb")
+	remote := filepath.Join(t.TempDir(), "hub.git")
+	git(t, hub, "init", "-q", "--bare", "-b", "main", remote)
+	git(t, hub, "remote", "add", "origin", remote)
+	must(t, "", "sync")
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, hub, "clone", "-q", remote, other)
+	os.WriteFile(filepath.Join(other, "global", "facts", "x.md"), []byte("---\ntitle: x\n---\n"), 0o644)
+	git(t, other, "add", "-A")
+	git(t, other, "commit", "-qm", "remote change")
+	git(t, other, "push", "-q")
+	git(t, hub, "reflog", "expire", "--expire=now", "--all") // only FETCH_HEAD could date the fetch
+	git(t, hub, "fetch", "-q", remote, "main")
+	r := doctorJSON(t)
+	if r.Sync.UntrackedFetch == "" || r.Sync.Behind != 0 || r.Sync.LastFetch != "" {
+		t.Fatalf("fetch by URL (its time must not be credited to origin/main): %+v", r.Sync)
+	}
+	if p := r.problem("a fetch by URL brought commit"); p == nil || !strings.Contains(p.Fix, "fetch origin") {
+		t.Fatalf("no problem for the untracked fetch\n%s", r.dump())
+	}
+	git(t, hub, "fetch", "-q", "origin")
+	if r = doctorJSON(t); r.Sync.UntrackedFetch != "" || r.Sync.Behind != 1 {
+		t.Fatalf("after fetching the remote: %+v", r.Sync)
+	}
+}

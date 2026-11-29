@@ -147,6 +147,10 @@ func syncProblems(s *kb.Store, h syncReport) []kb.Problem {
 		if h.LastFetch != "" {
 			asOf = "as of the last fetch, " + h.LastFetch
 		}
+		if h.UntrackedFetch != "" {
+			add(fmt.Sprintf("a fetch by URL brought commit %s of %s, which %s does not have: ahead and behind are counted without it", h.UntrackedFetch, h.Upstream, h.Upstream),
+				fmt.Sprintf("git -C %s fetch %s (updates %s), or kb sync", displayDir(top), h.Remote, h.Upstream))
+		}
 		if h.Behind > 0 {
 			add(fmt.Sprintf("%d commit(s) in %s are not merged here (%s)", h.Behind, h.Upstream, asOf), "kb sync")
 		}
@@ -259,6 +263,9 @@ func syncLine(h syncReport) string {
 			asOf = "last fetch " + h.LastFetch
 		}
 		s = fmt.Sprintf("git, tracking %s: %d ahead, %d behind (%s; not fetched now)", h.Upstream, h.Ahead, h.Behind, asOf)
+		if h.UntrackedFetch != "" {
+			s += fmt.Sprintf("; a later fetch by URL brought %s, which %s does not have", h.UntrackedFetch, h.Upstream)
+		}
 	}
 	if h.Uncommitted > 0 {
 		s += fmt.Sprintf("; %d uncommitted", h.Uncommitted)

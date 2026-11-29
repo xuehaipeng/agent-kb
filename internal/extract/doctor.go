@@ -24,6 +24,7 @@ const (
 	StatusFailed       = "failed"        // the last attempt to read it failed
 	StatusUnresolved   = "unresolved"    // whose it is is not established, so nothing is imported
 	StatusBlocked      = "blocked"       // imported into another project before: scans skip it until that is settled
+	StatusConflict     = "conflict"      // changes kb will not apply over an entry until someone merges them
 	StatusDisabled     = "disabled"      // capture is off for it here, and it holds unread content
 	StatusUnsupported  = "unsupported"   // it holds files no adapter reads, or reads only in part
 	StatusNeverScanned = "never_scanned" // it holds files, and none was ever read
@@ -113,6 +114,8 @@ type SourceHealth struct {
 	// deletedUnflagged of them are not recorded as deleted yet.
 	deletedEntries   []string
 	deletedUnflagged int
+	// conflictEntries: the entries whose sources are in conflict.
+	conflictEntries []string
 }
 
 // unreadable records a path that could not be read.
@@ -150,12 +153,13 @@ type SourceCheck struct {
 // runs for this store: none when its hooks feed another store. Answers are
 // cached.
 type hookReader struct {
-	c    SourceCheck
-	seen map[string]map[string]bool
+	c     SourceCheck
+	seen  map[string]map[string]bool
+	store map[string]bool // real directory -> its hooks feed this store
 }
 
 func (c SourceCheck) hooks() *hookReader {
-	return &hookReader{c: c, seen: map[string]map[string]bool{}}
+	return &hookReader{c: c, seen: map[string]map[string]bool{}, store: map[string]bool{}}
 }
 
 // at is the kb hooks a session started in dir runs, whichever store they
@@ -172,8 +176,20 @@ func (r *hookReader) at(dir string) map[string]bool {
 	return h
 }
 
-// feeds reports whether a hook run in dir uses this store.
-func (r *hookReader) feeds(dir string) bool { return r.c.Feeds == nil || r.c.Feeds(dir) }
+// feeds reports whether a hook run in dir uses this store. Discovery runs
+// git, so it is asked once per directory however many sessions ran there.
+func (r *hookReader) feeds(dir string) bool {
+	if r.c.Feeds == nil {
+		return true
+	}
+	key := kb.RealPath(dir)
+	if v, ok := r.store[key]; ok {
+		return v
+	}
+	v := r.c.Feeds(dir)
+	r.store[key] = v
+	return v
+}
 
 // SourceDiagnosis is every source kb reads for this store.
 type SourceDiagnosis struct {
@@ -502,7 +518,7 @@ func claudeMemorySources(s *kb.Store, c SourceCheck, capture string, last Backgr
 			then, now := projectOr(s, rp.Elsewhere), projectOr(s, root.Project)
 			h.Status = StatusBlocked
 			h.Detail = fmt.Sprintf("%d of its files were imported into %s, and the directory now belongs to %s: scans skip it until that is settled", len(rp.ElsewhereEntries), then, now)
-			h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory --accept-conflicts (imports it into %s; the entries in %s stay), or map it back: kb extract --map-root %s=%s", now, then, displayPath(root.Dir), then)
+			h.blockedFix = fmt.Sprintf("kb extract --scan claude-memory --accept-conflicts %s (imports this directory into %s; its entries in %s stay), or map it back: kb extract --map-root %s=%s", displayPath(root.Dir), now, then, displayPath(root.Dir), then)
 		case rp.Skipped != "":
 			// The scan does not open it; what it holds is counted here.
 			if n := markdownFiles(root.Dir); n > 0 {
@@ -540,6 +556,7 @@ func (h *SourceHealth) planned(f FilePlan) {
 		h.Files++
 		h.Imported++
 		h.Conflicts++
+		h.conflictEntries = appendOnce(h.conflictEntries, f.Entry)
 	case PlanFallback:
 		h.Files++
 		switch f.Fallback {
@@ -856,6 +873,8 @@ func finish(h *SourceHealth) {
 		h.Status, h.Detail = StatusFailed, fmt.Sprintf("%d path(s) here cannot be read (%s)", h.Unreadable, strings.Join(h.UnreadableExamples, "; "))
 	case h.Files == 0 && h.Unsupported == 0 && h.Deleted == 0:
 		h.Status = StatusEmpty
+	case h.Conflicts > 0:
+		h.Status = StatusConflict // not up to date until someone merges them
 	case off > 0:
 		h.Status = StatusDisabled
 	case h.Unsupported > 0 || h.TooLarge > 0:
@@ -956,7 +975,16 @@ func finish(h *SourceHealth) {
 			"kb extract --scan claude-memory (lists them); keep one file per note, or deprecate the entry")
 	}
 	if h.Conflicts > 0 {
-		add(fmt.Sprintf("%d source(s) in conflict: they changed in a way kb would not apply over their entry (the entry was edited, or the source is no longer one note), so the entry was left as it is", h.Conflicts), "kb extract --scan claude-memory (lists them); after merging by hand: kb extract --scan claude-memory --accept-conflicts")
+		// Name what to settle: acceptance covers what is named only, since
+		// one scan reads every project's memory.
+		var accept []string
+		for _, id := range h.conflictEntries {
+			if id != "" {
+				accept = append(accept, "--accept-conflicts "+id)
+			}
+		}
+		fix := "kb extract --scan claude-memory (lists them); merge each by hand, then kb extract --scan claude-memory " + strings.Join(accept, " ")
+		add(fmt.Sprintf("%d source(s) in conflict: they changed in a way kb would not apply over their entry (the entry was edited, or the source is no longer one note), so the entry was left as it is: %s", h.Conflicts, strings.Join(h.conflictEntries, ", ")), fix)
 	}
 }
 

@@ -159,7 +159,9 @@ and deleting it flags the entry for review instead of leaving it as if still
 backed. `feedback` memories become project rules, `project` and `reference`
 memories become facts, and `user` memories are never imported. If an entry was
 edited by hand and its memory changes too, the scan reports a conflict instead
-of overwriting; after merging, `--accept-conflicts` settles it.
+of overwriting; after merging, `--accept-conflicts <entry id>` settles that
+conflict (or `--accept-conflicts <memory directory>`, everything in that
+directory). Nothing that is not named is settled.
 
 Imported entries record no commit and no import-time deadline: they were read,
 not checked against the code. Their deadline counts from the source's own
@@ -449,7 +451,9 @@ this machine:
   - a status: `up_to_date`, `empty`, `absent`, `pending`, `never_scanned`,
     `disabled` (capture is manual here), `unsupported` (files no adapter reads,
     or too large for one import), `unresolved`, `blocked` (imported into
-    another project before, so scans skip it until that is settled) or
+    another project before, so scans skip it until that is settled),
+    `conflict` (a change kb will not apply over an entry until it is merged)
+    or
     `failed` (the last background job of its kind recorded a failure).
 
 It is read-only: it does not register the checkout, takes no lock, does not
