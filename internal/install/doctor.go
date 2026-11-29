@@ -644,7 +644,7 @@ type settingsLayer struct {
 	managed bool
 	hooks   map[string]bool
 	disable *bool // disableAllHooks, when the file sets it
-	only    bool  // allowManagedHooksOnly (managed settings only)
+	only    *bool // allowManagedHooksOnly, when a managed file sets it
 }
 
 // claudeLayers are the settings files a session started in repo reads,
@@ -689,7 +689,7 @@ func claudeLayers(repo string) []settingsLayer {
 			l.disable = &v
 		}
 		if v, ok := root["allowManagedHooksOnly"].(bool); ok && f.managed {
-			l.only = v
+			l.only = &v
 		}
 		out = append(out, l)
 	}
@@ -713,8 +713,9 @@ type ClaudeHooks struct {
 // the Windows registry, server-managed settings, --settings) are not seen.
 func EffectiveClaudeHooks(repo string) ClaudeHooks {
 	h := ClaudeHooks{Hooks: map[string]bool{}, Configured: map[string]bool{}}
-	var disable, managedDisable *settingsLayer
-	only := ""
+	// Both settings are scalars: the last file that sets one decides, so a
+	// later managed drop-in's false clears an earlier true.
+	var disable, managedDisable, onlyBy *settingsLayer
 	layers := claudeLayers(repo)
 	for i := range layers {
 		l := &layers[i]
@@ -727,9 +728,13 @@ func EffectiveClaudeHooks(repo string) ClaudeHooks {
 				managedDisable = l
 			}
 		}
-		if l.only {
-			only = l.path
+		if l.only != nil {
+			onlyBy = l
 		}
+	}
+	only := ""
+	if onlyBy != nil && *onlyBy.only {
+		only = onlyBy.path
 	}
 	userOff := disable != nil && *disable.disable
 	managedOff := managedDisable != nil && *managedDisable.disable

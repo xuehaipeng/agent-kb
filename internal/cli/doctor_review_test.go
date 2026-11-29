@@ -103,6 +103,11 @@ func TestDoctorReviewDisabledHooks(t *testing.T) {
 	if a := claude(); a.Capture != kb.CaptureManual || !strings.Contains(a.HooksOff, "allowManagedHooksOnly") {
 		t.Fatalf("allowManagedHooksOnly: %+v", a)
 	}
+	// A later managed file's false replaces an earlier true.
+	managedSettings(t, map[string]string{"managed-settings.json": `{"allowManagedHooksOnly": true}`, "managed-settings.d/50-team.json": `{"allowManagedHooksOnly": false}`})
+	if a := claude(); a.Capture != kb.CaptureFull || a.HooksOff != "" {
+		t.Fatalf("allowManagedHooksOnly turned off again by a drop-in: %+v", a)
+	}
 	// Managed hooks run even when user settings disable all hooks.
 	managedSettings(t, map[string]string{"managed-settings.json": `{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"kb hook claude"}]}]}}`})
 	setJSON(t, filepath.Join(repo, ".claude", "settings.json"), "disableAllHooks", nil)
